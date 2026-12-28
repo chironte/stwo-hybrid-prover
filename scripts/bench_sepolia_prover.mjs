@@ -141,7 +141,7 @@ async function main() {
     const proofStr = typeof result?.proof === 'string' ? result.proof : JSON.stringify(result?.proof || '');
     const proofHash = crypto.createHash('sha256').update(proofStr).digest('hex');
     console.log(
-      `run=${i} latency=${dt.toFixed(3)}s proof_len=${proofStr.length} proof_sha256=${proofHash.slice(0, 16)} facts=${JSON.stringify(result?.proof_facts || [])}`
+      `run=${i} latency=${dt.toFixed(3)}s proof_len=${proofStr.length} proof_sha256=${proofHash} facts=${JSON.stringify(result?.proof_facts || [])}`
     );
   }
 }

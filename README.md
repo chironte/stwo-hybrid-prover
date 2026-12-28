@@ -53,8 +53,10 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, 10-repetition
   - `Transfer`: `15.009 s` -> **`13.472 s`** median (`2.46 GiB` cgroup delta, `0` swap).
   - `Withdraw`: `15.397 s` -> **`13.898 s`** median (`3.78 GiB` peak RSS, `0` swap).
 - **Live Sepolia `starknet_transaction_prover` (8 vCPUs, 10 GiB RAM):**
-  - Original `deps-v16`: `22.276 s` median (`22.222 s` mean), peak `VmHWM=4.08 GiB`, `MemoryCurrent=3.02 GiB`, `VmSwap=0`.
-  - **Chironte Hybrid V2**: **`12.649 s` median** (`12.606 s` warm median, `12.721 s` mean across 4 consecutive proofs — **43.4% faster**), peak `VmHWM=3.36 GiB`, `MemoryCurrent=2.46 GiB`, cgroup `memory.peak=3.7 GiB`, `VmSwap=0`.
+  - **Identical-input comparison:** **`12.705 s` vs `26.694 s`** on block `20335418` (**52.4% latency reduction**, identical `proof_len=318,432`); **`11.634 s` vs `22.670 s`** on block `20337051` (**48.7% reduction**) with identical full SHA-256 `5424a34cea4fea37e5660977f832d45f30048342e5f4925e5dbe12ac708499b7`.
+  - **Consecutive `HEAD - 10` runs:** Original `deps-v16` `22.276 s` median (`22.222 s` mean) vs **Chironte Hybrid V2** **`12.649 s` median** (`12.606 s` warm median, `12.721 s` mean — **43.4% faster**), peak `VmHWM=3.36 GiB`, `MemoryCurrent=2.46 GiB`, cgroup `memory.peak=3.7 GiB`, `VmSwap=0`.
+- **On-chain L2 settlement status:** End-to-end `starknet_proveTransaction` generation for STRK20 `deposit` succeeded (`14.764 s`), while **on-chain L2 settlement remains pending** (`SCREENING_REQUIRED`). STRK20 v0.14.3 pool deposits require an independent FPI screening attestation; Chironte maintains FPI as a separate integration without bypassing protocol requirements.
+- **Mainnet readiness:** Mainnet activation is staged behind completion of the 24-hour Sepolia monitor and active verifier compatibility validation, with immediate rollback to the preserved `deps-v16` binary.
 
 ## Hardware Requirements & Known Limitations
 

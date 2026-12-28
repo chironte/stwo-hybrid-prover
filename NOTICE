@@ -19,4 +19,11 @@ Modifications and additions by Chironte (2026):
 - `crates/stwo/src/prover/backend/simd/fft/mod.rs`: L1/L2 cache-tiled `transpose_vecs` and differential tests.
 - `crates/stwo/src/prover/backend/simd/blake2s.rs` and `crates/stwo/src/prover/backend/simd/grind.rs`: Specialized `hash_16_grind` and early-exit Blake2s PoW grinding with differential tests.
 - `crates/common/src/prover_types/simd.rs` and `crates/constraint-framework/src/prover/simd_domain.rs`: Compatibility fixes for modern Rust toolchains (`rustc 1.100`).
-- `docs/benchmarks.md`, `CHANGELOG.md`, `README.md`, `scripts/bench_sepolia_prover.mjs`: Reproducible benchmarks and documentation.
+- `docs/benchmarks.md`, `CHANGELOG.md`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `scripts/bench_sepolia_prover.mjs`: Reproducible benchmarks and documentation.
+
+3. Distributed Binary (`starknet_transaction_prover`) Third-Party License Audit
+   Audited via `cargo tree -p starknet_transaction_prover --features stwo_proving -e normal --target x86_64-unknown-linux-gnu` (887 dependency entries):
+   - Core StarkWare crates (`starkware-libs/sequencer`, `starkware-libs/proving`, `starkware-libs/stwo-circuits`, `cairo-lang-*`): `Apache-2.0`.
+   - Permissive third-party crates: `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unlicense`, `Zlib`, `CC0-1.0`, `BSL-1.0`, `0BSD`, `CDLA-Permissive-2.0` (`webpki-roots v1.0.4`), `Unicode-3.0` (`icu_*`, `litemap`, `tinystr`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec`, `potential_utf`), `bzip2-1.0.6` (`libbz2-rs-sys v0.1.3`), and `GPL-3.0/MIT` (`unescaper v0.1.6`, used under the `MIT` option).
+   - **MPL-2.0 (file-level weak copyleft):** `colored v3.0.0`, `indent v0.1.1`, `vector-map v1.0.2`. These crates are used unmodified as standard crates.io dependencies; their MPL-2.0 license terms and source availability are preserved under crates.io / upstream repositories.
+
