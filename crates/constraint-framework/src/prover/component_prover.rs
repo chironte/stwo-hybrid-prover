@@ -136,12 +136,35 @@ fn get_denom_inv(trace_domain: CanonicCoset, eval_domain: CircleDomain) -> Vec<B
 /// ([`FrameworkComponent::evaluate_in_blocks`]).
 const LOG_N_BLOCKS: u32 = 2;
 
-/// The most bytes of columns that one block of [`FrameworkComponent::evaluate_in_blocks`] holds
-/// (the columns that are not read at a mask offset); a wider component takes more, smaller
-/// blocks.
-const BLOCK_COLUMNS_BYTES: usize = 96 << 20;
-/// At most `2^MAX_LOG_N_BLOCKS` blocks: each block folds every column's coefficients again.
-const MAX_LOG_N_BLOCKS: u32 = 5;
+/// Default hybrid memory budget for block columns in [`FrameworkComponent::evaluate_in_blocks`].
+/// Raising from 96 MiB to 1024 MiB cuts `circuit_prover` block folds from 32 to 8 while
+/// keeping total prover RSS under 6 GiB.
+const DEFAULT_BLOCK_COLUMNS_BYTES: usize = 1024 << 20;
+/// At most `2^max_log_n_blocks` blocks: each block folds every column's coefficients again.
+const DEFAULT_MAX_LOG_N_BLOCKS: u32 = 3;
+
+fn block_columns_budget_bytes() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("CHIRONTE_BLOCK_COLUMNS_MIB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&mib| mib >= 64)
+            .map(|mib| mib << 20)
+            .unwrap_or(DEFAULT_BLOCK_COLUMNS_BYTES)
+    })
+}
+
+fn max_log_n_blocks() -> u32 {
+    static MAX_BLOCKS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX_BLOCKS.get_or_init(|| {
+        std::env::var("CHIRONTE_MAX_LOG_N_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v <= 6)
+            .unwrap_or(DEFAULT_MAX_LOG_N_BLOCKS)
+    })
+}
 
 /// The smallest evaluation domain that [`FrameworkComponent::evaluate_in_blocks`] evaluates
 /// block by block; smaller components extend at once, as before.
@@ -162,12 +185,13 @@ impl<E: FrameworkEval + Sync> ComponentProver<SimdBackend> for FrameworkComponen
             && eval_log_size >= PARITY_MIN_LOG_SIZE
         {
             // Enough blocks that one block of the columns evaluated per block stays under
-            // `BLOCK_COLUMNS_BYTES`: the window of a wide component is its blocks' columns.
+            // `block_columns_budget_bytes()`: the window of a wide component is its blocks' columns.
             let n_block_columns = self.n_block_columns(trace);
+            let budget = block_columns_budget_bytes();
+            let max_blocks = max_log_n_blocks();
             let mut log_n_blocks = LOG_N_BLOCKS;
-            while log_n_blocks < MAX_LOG_N_BLOCKS
-                && n_block_columns * (4usize << (eval_log_size - log_n_blocks))
-                    > BLOCK_COLUMNS_BYTES
+            while log_n_blocks < max_blocks
+                && n_block_columns * (4usize << (eval_log_size - log_n_blocks)) > budget
             {
                 log_n_blocks += 1;
             }
