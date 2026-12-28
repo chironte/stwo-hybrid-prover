@@ -1,4 +1,5 @@
 use std::ops::Mul;
+use std::simd::Select;
 
 use num_traits::Zero;
 use stwo::core::Fraction;
