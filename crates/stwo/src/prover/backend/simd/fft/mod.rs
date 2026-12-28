@@ -15,6 +15,20 @@ pub const CACHED_FFT_LOG_SIZE: u32 = 16;
 
 pub const MIN_FFT_LOG_SIZE: u32 = 5;
 
+/// Validate the complete layer shape before any kernel uses unchecked twiddle indexing.
+/// Layer zero combines the two lowest circle layers, hence `N/4` rather than `N/2`.
+pub(super) fn validate_twiddles(twiddles: &[&[u32]], log_size: usize) {
+    assert!((MIN_FFT_LOG_SIZE as usize..=30).contains(&log_size), "unsupported SIMD FFT size");
+    assert_eq!(twiddles.len(), log_size - 1, "invalid FFT twiddle layer count");
+    for (layer, values) in twiddles.iter().enumerate() {
+        assert_eq!(
+            values.len(),
+            1usize << (log_size - 2 - layer),
+            "invalid FFT twiddle layer size"
+        );
+    }
+}
+
 // TODO(andrew): FFTs return a redundant representation, that can get the value P. need to deal with
 // it. Either: reduce before commitment or regenerate proof with new seed if redundant value
 // decommitted.

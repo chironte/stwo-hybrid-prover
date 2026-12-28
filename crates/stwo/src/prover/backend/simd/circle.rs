@@ -22,13 +22,15 @@ use crate::core::fields::{Field, FieldExpOps, batch_inverse};
 use crate::core::poly::circle::{CanonicCoset, CircleDomain};
 use crate::core::poly::utils::{domain_line_twiddles_from_tree, fold, get_folding_alphas};
 use crate::core::utils::{SliceExt, bit_reverse_index};
+use crate::parallel_iter;
 use crate::prover::backend::cpu::circle::slow_precompute_twiddles;
-use crate::prover::backend::simd::column::BaseColumn;
+use crate::prover::backend::simd::column::{BaseColumn, advise_pages};
 use crate::prover::backend::simd::fft::transpose_vecs;
 use crate::prover::backend::simd::fri::fold_circle_evaluation_into_line;
 use crate::prover::backend::simd::m31::PackedM31;
 use crate::prover::backend::{Col, Column, CpuBackend};
 use crate::prover::fri::FriOps;
+use crate::prover::mempool::BaseColumnPool;
 use crate::prover::poly::BitReversedOrder;
 use crate::prover::poly::circle::{CircleCoefficients, CircleEvaluation, PolyOps};
 use crate::prover::poly::twiddles::TwiddleTree;
@@ -126,6 +128,268 @@ impl SimdBackend {
 
 // TODO(shahars): Everything is returned in redundant representation, where values can also be P.
 // Decide if and when it's ok and what to do if it's not.
+/// [`PolyOps::interpolate`] for the SIMD backend, with the coefficients of large columns written to
+/// a buffer taken from `pool` when there is one.
+fn interpolate_ex(
+    eval: CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>,
+    twiddles: &TwiddleTree<SimdBackend>,
+    pool: Option<&BaseColumnPool<SimdBackend>>,
+) -> CircleCoefficients<SimdBackend> {
+    let _span = span!(Level::TRACE, "", class = "iFFT").entered();
+    eval.values.assert_valid_storage();
+    let log_size = eval.values.length.ilog2();
+    assert_eq!(eval.values.len(), eval.domain.size());
+    if log_size < MIN_FFT_LOG_SIZE {
+        let cpu_poly = eval.to_cpu().interpolate();
+        return CircleCoefficients::new(cpu_poly.coeffs.into_iter().collect());
+    }
+
+    let mut values = eval.values;
+    let twiddles = domain_line_twiddles_from_tree(eval.domain, &twiddles.itwiddles);
+    super::fft::validate_twiddles(&twiddles, log_size as usize);
+
+    // TODO(alont): Cache this inversion.
+    let inv = PackedBaseField::broadcast(BaseField::from(eval.domain.size()).inverse());
+    let log_n_elements = log_size as usize;
+    let log_n_vecs = log_n_elements - LOG_N_LANES as usize;
+
+    // With a pool, the coefficients of a large column are written to a buffer of the pool (or a
+    // fresh one), through the fused first pass and transposition of `ifft_out_of_place`, and
+    // the evaluation buffer goes back to the pool.
+    let pooled = match pool {
+        Some(pool) if log_n_elements > CACHED_FFT_LOG_SIZE as usize => Some((
+            pool,
+            pool.try_take(log_size).unwrap_or_else(|| BaseColumn::zeros(1 << log_size)),
+        )),
+        _ => None,
+    };
+
+    // SAFETY: valid storage and the full twiddle shape were checked above. Owned
+    // Vecs provide aligned, disjoint buffers, and the FFT writes every output once.
+    // Rayon tasks own disjoint blocks; their scatter is a bijective (a,b,c)->(c,b,a)
+    // permutation, completed before the next pass reads the destination.
+    unsafe {
+        let ptr = transmute::<*mut PackedBaseField, *mut u32>(values.data.as_mut_ptr());
+        if let Some((pool, mut coeffs)) = pooled {
+            coeffs.assert_valid_storage();
+            assert_eq!(coeffs.len(), values.len(), "pooled coefficient buffer size mismatch");
+            ifft::ifft_out_of_place(
+                ptr.cast_const(),
+                transmute::<*mut PackedBaseField, *mut u32>(coeffs.data.as_mut_ptr()),
+                &twiddles,
+                log_n_elements,
+                inv,
+            );
+            pool.give_back(log_size, values);
+            return CircleCoefficients::new(coeffs);
+        }
+        if log_n_elements <= CACHED_FFT_LOG_SIZE as usize {
+            ifft::ifft(ptr, &twiddles, log_n_elements);
+            #[cfg(not(feature = "parallel"))]
+            values.data.iter_mut().for_each(|x| *x *= inv);
+            #[cfg(feature = "parallel")]
+            values
+                .data
+                .par_chunks_mut(1 << 10)
+                .for_each(|chunk| chunk.iter_mut().for_each(|x| *x *= inv));
+        } else {
+            // The passes of `ifft::ifft`, with the scaling by `inv` done by the last pass while
+            // each chunk is still in cache instead of by a pass of its own over the array.
+            let fft_layers_pre_transpose = log_n_vecs.div_ceil(2);
+            let fft_layers_post_transpose = log_n_vecs / 2;
+            ifft::ifft_lower_with_vecwise(
+                ptr,
+                &twiddles[..3 + fft_layers_pre_transpose],
+                log_n_elements,
+                fft_layers_pre_transpose + LOG_N_LANES as usize,
+            );
+            transpose_vecs(ptr, log_n_vecs);
+            ifft::ifft_lower_without_vecwise(
+                ptr,
+                &twiddles[3 + fft_layers_pre_transpose..],
+                log_n_elements,
+                fft_layers_post_transpose,
+                Some(inv),
+            );
+        }
+    }
+
+    CircleCoefficients::new(values)
+}
+
+/// Weights for the first `2^s` bit-reversed entries of an evaluation on `coset`'s domain: the twin
+/// coset `±(G_{n+1} + <G_{s-1}>)`, which interpolates the FFT space of size `2^s` exactly. Its
+/// vanishing polynomial is `pi^(s-1)(x) - pi^(s-1)(x_0)`, its derivative the canonic one.
+fn twin_coset_barycentric_weights_into(
+    coset: CanonicCoset,
+    p: CirclePoint<SecureField>,
+    mut buffer: SecureColumnByCoords<SimdBackend>,
+) -> SecureColumnByCoords<SimdBackend> {
+    let s = buffer.len().ilog2();
+    assert!(s >= LOG_N_LANES && s < coset.log_size() && buffer.len() == 1 << s);
+    let initial = CirclePointIndex::subgroup_gen(coset.log_size() + 1);
+    let domain = CircleDomain::new(Coset::new(initial, s - 1));
+    let weights_vec_len = domain.size() / N_LANES;
+
+    let p = p.into_ef::<SecureField>();
+    let p_0 = domain.at(0).into_ef::<SecureField>();
+    let si_0 = SecureField::one()
+        / ((p_0.y * SecureField::from(-2))
+            * coset_vanishing_derivative(Coset::new(initial, s), p_0));
+
+    #[cfg(not(feature = "parallel"))]
+    let vi_p = (0..weights_vec_len)
+        .map(|i| {
+            PackedSecureField::from_array(std::array::from_fn(|j| {
+                point_vanishing(
+                    domain.at(bit_reverse_index(i * N_LANES + j, s)).into_ef::<SecureField>(),
+                    p,
+                )
+            }))
+        })
+        .collect_vec();
+
+    #[cfg(feature = "parallel")]
+    let vi_p: Vec<PackedSecureField> = (0..weights_vec_len)
+        .into_par_iter()
+        .map(|i| {
+            PackedSecureField::from_array(std::array::from_fn(|j| {
+                point_vanishing(
+                    domain.at(bit_reverse_index(i * N_LANES + j, s)).into_ef::<SecureField>(),
+                    p,
+                )
+            }))
+        })
+        .collect();
+
+    let vi_p_inverse = batch_inverse(&vi_p);
+
+    let mut vn_p = p.x;
+    let mut vn_0 = SecureField::from(p_0.x);
+    for _ in 1..s {
+        vn_p = CirclePoint::double_x(vn_p);
+        vn_0 = CirclePoint::double_x(vn_0);
+    }
+    let vn_p = vn_p - vn_0;
+
+    // Even bit-reversed indices lie on the half coset, odd ones on its conjugate.
+    let si_i_vn_p = PackedSecureField::from_array(std::array::from_fn(|i| {
+        if i.is_multiple_of(2) { si_0 * vn_p } else { -si_0 * vn_p }
+    }));
+
+    #[cfg(not(feature = "parallel"))]
+    for (i, vi_p_inverse) in vi_p_inverse.iter().enumerate() {
+        for (column, value) in
+            buffer.columns.iter_mut().zip((*vi_p_inverse * si_i_vn_p).into_packed_m31s())
+        {
+            column.data[i] = value;
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    {
+        const CHUNK_SIZE: usize = 1 << 10;
+        buffer.par_chunks_mut(CHUNK_SIZE).zip(vi_p_inverse.par_chunks(CHUNK_SIZE)).for_each(
+            |(mut chunk, vi_p_inverse_chunk)| {
+                for (i, vi_p_inverse) in vi_p_inverse_chunk.iter().enumerate() {
+                    for (column, value) in
+                        chunk.0.iter_mut().zip((*vi_p_inverse * si_i_vn_p).into_packed_m31s())
+                    {
+                        column.0[i] = value;
+                    }
+                }
+            },
+        );
+    }
+
+    buffer
+}
+
+/// Constants shared by all 256-word chunks of a twin-coset interpolation.
+/// Adapted from Claude/Fable v12's grouped, blocked OODS evaluation.
+struct TwinCosetWeightSetup {
+    vanishing_scale: PackedSecureField,
+    point_x: PackedSecureField,
+    point_y: PackedSecureField,
+    lanes: [PackedM31; 5],
+    initial: CirclePointIndex,
+    low_points: Vec<CirclePoint<BaseField>>,
+}
+
+fn twin_coset_weight_setup(
+    coset: CanonicCoset,
+    p: CirclePoint<SecureField>,
+    len: usize,
+) -> TwinCosetWeightSetup {
+    let s = len.ilog2();
+    assert!(s >= LOG_N_LANES && s < coset.log_size() && len == 1 << s);
+    let initial = CirclePointIndex::subgroup_gen(coset.log_size() + 1);
+    let index = |value: usize, bits: u32, shift: u32| {
+        CirclePointIndex(value.reverse_bits() >> (usize::BITS - bits) << shift)
+    };
+    let (mut vanishing_at_point, mut vanishing_at_initial) = (p.x, initial.to_point().x);
+    for _ in 1..s {
+        vanishing_at_point = CirclePoint::double_x(vanishing_at_point);
+        vanishing_at_initial = CirclePoint::double_x(vanishing_at_initial);
+    }
+    let derivative = -BaseField::from_u32_unchecked(1 << s)
+        * CirclePointIndex::subgroup_gen(coset.log_size() - s + 2).to_point().y;
+    let vanishing_scale = PackedSecureField::broadcast(
+        (vanishing_at_point - SecureField::from(vanishing_at_initial)) * derivative.inverse(),
+    );
+
+    // A packed word uses three circle-index bits and the conjugation bit. The next eight
+    // bits select a word within a 256-word chunk; the remaining twenty select the chunk.
+    let low_points =
+        (0..(len / N_LANES).min(256)).map(|word| index(word, 8, 20).to_point()).collect();
+    let low: [_; 8] = std::array::from_fn(|lane| index(lane, 3, 28).to_point());
+    let sign = |lane: usize, value: BaseField| if lane & 1 == 0 { value } else { -value };
+    let pack = |f: &dyn Fn(usize) -> BaseField| PackedM31::from_array(std::array::from_fn(f));
+    let lanes = [
+        pack(&|lane| low[lane >> 1].x),
+        pack(&|lane| low[lane >> 1].y),
+        pack(&|lane| sign(lane, low[lane >> 1].x)),
+        pack(&|lane| sign(lane, low[lane >> 1].y)),
+        pack(&|lane| sign(lane, BaseField::one())),
+    ];
+    TwinCosetWeightSetup {
+        vanishing_scale,
+        point_x: PackedSecureField::broadcast(p.x),
+        point_y: PackedSecureField::broadcast(p.y),
+        lanes,
+        initial,
+        low_points,
+    }
+}
+
+/// Generates at most 256 packed weights, reused across every column before advancing.
+fn twin_coset_weight_chunk(
+    setup: &TwinCosetWeightSetup,
+    chunk_index: usize,
+    len: usize,
+) -> Vec<PackedSecureField> {
+    let [lane_x, lane_y, signed_x, signed_y, signs] = setup.lanes;
+    let one = PackedM31::broadcast(BaseField::one());
+    let high_index = CirclePointIndex(chunk_index.reverse_bits() >> (usize::BITS - 20));
+    let high_point = (setup.initial + high_index).to_point();
+    let mut numerators = Vec::with_capacity(len);
+    let mut denominators = Vec::with_capacity(len);
+    for low_point in &setup.low_points[..len] {
+        let point = high_point + *low_point;
+        let x = PackedM31::broadcast(point.x);
+        let y = PackedM31::broadcast(point.y);
+        let domain_x = x * lane_x - y * lane_y;
+        let domain_y = x * signed_y + y * signed_x;
+        numerators.push((setup.point_x * domain_x + setup.point_y * domain_y + one) * signs);
+        denominators.push(setup.point_y * domain_x - setup.point_x * domain_y);
+    }
+    let mut inverses = vec![PackedSecureField::zero(); len];
+    super::qm31::batch_inverse_packed_qm31(&denominators, &mut inverses);
+    zip(numerators, inverses)
+        .map(|(numerator, inverse)| numerator * inverse * setup.vanishing_scale)
+        .collect()
+}
+
 impl PolyOps for SimdBackend {
     // The twiddles type is i32, and not BaseField. This is because the fast AVX mul implementation
     //  requires one of the numbers to be shifted left by 1 bit. This is not a reduced
@@ -136,30 +400,15 @@ impl PolyOps for SimdBackend {
         eval: CircleEvaluation<Self, BaseField, BitReversedOrder>,
         twiddles: &TwiddleTree<Self>,
     ) -> CircleCoefficients<Self> {
-        let _span = span!(Level::TRACE, "", class = "iFFT").entered();
-        let log_size = eval.values.length.ilog2();
-        if log_size < MIN_FFT_LOG_SIZE {
-            let cpu_poly = eval.to_cpu().interpolate();
-            return CircleCoefficients::new(cpu_poly.coeffs.into_iter().collect());
-        }
+        interpolate_ex(eval, twiddles, None)
+    }
 
-        let mut values = eval.values;
-        let twiddles = domain_line_twiddles_from_tree(eval.domain, &twiddles.itwiddles);
-
-        // Safe because [PackedBaseField] is aligned on 64 bytes.
-        unsafe {
-            ifft::ifft(
-                transmute::<*mut PackedBaseField, *mut u32>(values.data.as_mut_ptr()),
-                &twiddles,
-                log_size as usize,
-            );
-        }
-
-        // TODO(alont): Cache this inversion.
-        let inv = PackedBaseField::broadcast(BaseField::from(eval.domain.size()).inverse());
-        values.data.iter_mut().for_each(|x| *x *= inv);
-
-        CircleCoefficients::new(values)
+    fn interpolate_pooled(
+        eval: CircleEvaluation<Self, BaseField, BitReversedOrder>,
+        twiddles: &TwiddleTree<Self>,
+        pool: &BaseColumnPool<Self>,
+    ) -> CircleCoefficients<Self> {
+        interpolate_ex(eval, twiddles, Some(pool))
     }
 
     fn eval_at_point(
@@ -229,6 +478,10 @@ impl PolyOps for SimdBackend {
         (sum * twiddle_lows).pointwise_sum()
     }
 
+    fn barycentric_log_size(log_size: u32, log_blowup: u32) -> u32 {
+        log_size.saturating_sub(log_blowup).max(LOG_N_LANES).min(log_size)
+    }
+
     fn barycentric_weights_into(
         coset: CanonicCoset,
         p: CirclePoint<SecureField>,
@@ -236,6 +489,9 @@ impl PolyOps for SimdBackend {
     ) -> SecureColumnByCoords<SimdBackend> {
         let domain = coset.circle_domain();
         let log_size = domain.log_size();
+        if buffer.len() < domain.size() {
+            return twin_coset_barycentric_weights_into(coset, p, buffer);
+        }
         assert_eq!(buffer.len(), domain.size());
         let weights_vec_len = domain.size().div_ceil(N_LANES);
         if weights_vec_len == 1 {
@@ -336,12 +592,12 @@ impl PolyOps for SimdBackend {
         };
 
         #[cfg(not(feature = "parallel"))]
-        return (0..evals.domain.size().div_ceil(N_LANES))
+        return (0..weights.len().div_ceil(N_LANES))
             .fold(PackedSecureField::zero(), |acc, i| acc + (weight_at(i) * evals.values.data[i]))
             .pointwise_sum();
 
         #[cfg(feature = "parallel")]
-        return (0..evals.domain.size().div_ceil(N_LANES))
+        return (0..weights.len().div_ceil(N_LANES))
             .into_par_iter()
             .fold(PackedSecureField::zero, |acc: PackedSecureField, i: usize| {
                 acc + (weight_at(i) * evals.values.data[i])
@@ -350,6 +606,88 @@ impl PolyOps for SimdBackend {
             .to_array()
             .into_par_iter()
             .sum::<SecureField>();
+    }
+
+    fn barycentric_eval_group(
+        evals: &[&CircleEvaluation<Self, BaseField, BitReversedOrder>],
+        weights: &SecureColumnByCoords<Self>,
+    ) -> Vec<SecureField> {
+        if evals.is_empty() {
+            return Vec::new();
+        }
+        // One pass over the weights for all the columns, as in `subdomain_eval_group`.
+        let n_words = weights.len().div_ceil(N_LANES);
+        let zero = || vec![PackedSecureField::zero(); evals.len()];
+        let fold = |mut accumulators: Vec<PackedSecureField>, chunk_index: usize| {
+            let start = chunk_index * 256;
+            let chunk_len = 256.min(n_words - start);
+            let chunk_weights = (start..start + chunk_len)
+                .map(|i| {
+                    PackedSecureField::from_packed_m31s(std::array::from_fn(|j| {
+                        weights.columns[j].data[i]
+                    }))
+                })
+                .collect::<Vec<_>>();
+            for (accumulator, eval) in accumulators.iter_mut().zip(evals) {
+                let values = &eval.values.data[start..start + chunk_len];
+                *accumulator += zip(&chunk_weights, values)
+                    .fold(PackedSecureField::zero(), |sum, (weight, value)| sum + *weight * *value);
+            }
+            accumulators
+        };
+        #[cfg(not(feature = "parallel"))]
+        let sums = (0..n_words.div_ceil(256)).fold(zero(), fold);
+        #[cfg(feature = "parallel")]
+        let sums = (0..n_words.div_ceil(256))
+            .into_par_iter()
+            .fold(zero, fold)
+            .reduce(zero, |a, b| zip(a, b).map(|(x, y)| x + y).collect());
+        sums.into_iter().map(|sum| sum.pointwise_sum()).collect()
+    }
+
+    fn subdomain_eval_group(
+        coset: CanonicCoset,
+        log_blowup: u32,
+        p: CirclePoint<SecureField>,
+        evals: &[&CircleEvaluation<Self, BaseField, BitReversedOrder>],
+    ) -> Vec<SecureField> {
+        if evals.is_empty() {
+            return Vec::new();
+        }
+        let log_size = Self::barycentric_log_size(coset.log_size(), log_blowup);
+        let len = 1usize << log_size;
+        if len < N_LANES || log_size == coset.log_size() {
+            // Keep the existing full-domain path, including zeroed padding for tiny domains.
+            let buffer = SecureColumnByCoords::<Self>::zeros(len);
+            let weights = Self::barycentric_weights_into(coset, p, buffer);
+            return evals
+                .iter()
+                .map(|eval| Self::barycentric_eval_at_point(eval, &weights))
+                .collect();
+        }
+
+        let setup = twin_coset_weight_setup(coset, p, len);
+        let n_words = len / N_LANES;
+        let zero = || vec![PackedSecureField::zero(); evals.len()];
+        let fold = |mut accumulators: Vec<PackedSecureField>, chunk_index: usize| {
+            let start = chunk_index * 256;
+            let chunk_len = 256.min(n_words - start);
+            let weights = twin_coset_weight_chunk(&setup, chunk_index, chunk_len);
+            for (accumulator, eval) in accumulators.iter_mut().zip(evals) {
+                let values = &eval.values.data[start..start + chunk_len];
+                *accumulator += zip(&weights, values)
+                    .fold(PackedSecureField::zero(), |sum, (weight, value)| sum + *weight * *value);
+            }
+            accumulators
+        };
+        #[cfg(not(feature = "parallel"))]
+        let sums = (0..n_words.div_ceil(256)).fold(zero(), fold);
+        #[cfg(feature = "parallel")]
+        let sums = (0..n_words.div_ceil(256))
+            .into_par_iter()
+            .fold(zero, fold)
+            .reduce(zero, |a, b| zip(a, b).map(|(x, y)| x + y).collect());
+        sums.into_iter().map(|sum| sum.pointwise_sum()).collect()
     }
 
     fn eval_at_point_by_folding(
@@ -413,31 +751,106 @@ impl PolyOps for SimdBackend {
         // Evaluate on big domains by evaluating on several subdomains.
         let log_subdomains = log_size - fft_log_size;
 
-        for i in 0..(1 << log_subdomains) {
-            // The subdomain twiddles are a slice of the large domain twiddles.
-            let subdomain_twiddles = (0..(fft_log_size - 1))
-                .map(|layer_i| {
-                    &twiddles[layer_i as usize]
-                        [i << (fft_log_size - 2 - layer_i)..(i + 1) << (fft_log_size - 2 - layer_i)]
-                })
-                .collect::<Vec<_>>();
+        // The twiddles of each subdomain are a slice of the large domain twiddles.
+        let subdomain_twiddles = (0..(1usize << log_subdomains))
+            .map(|i| {
+                (0..(fft_log_size - 1))
+                    .map(|layer_i| {
+                        &twiddles[layer_i as usize][i << (fft_log_size - 2 - layer_i)
+                            ..(i + 1) << (fft_log_size - 2 - layer_i)]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
 
-            // FFT from the coefficients buffer directly into the provided buffer.
-            unsafe {
-                rfft::fft(
-                    transmute::<*const PackedBaseField, *const u32>(poly.coeffs.data.as_ptr()),
-                    transmute::<*mut PackedBaseField, *mut u32>(
-                        buffer.data[i << (fft_log_size - LOG_N_LANES)
-                            ..(i + 1) << (fft_log_size - LOG_N_LANES)]
-                            .as_mut_ptr(),
-                    ),
-                    &subdomain_twiddles,
-                    fft_log_size as usize,
-                );
-            }
-        }
+        // Map the pages of the destination in one call before the FFT's stores fault them in one
+        // by one (a hint: no-op where the kernel does not support it).
+        advise_pages(&buffer.data, true);
+
+        // FFT from the coefficients buffer directly into the provided buffer.
+        fft_subdomains_into(poly, &mut buffer, &subdomain_twiddles);
 
         CircleEvaluation::new(domain, buffer)
+    }
+
+    const STRIPES: bool = true;
+
+    fn evaluate_from_prefix(
+        prefix: &Col<Self, BaseField>,
+        log_size: u32,
+        domain: CircleDomain,
+        targets: &[(usize, Vec<usize>)],
+        scratch: &mut Col<Self, BaseField>,
+    ) -> Option<Vec<Vec<BaseField>>> {
+        evaluate_from_prefix_simd(prefix, log_size, domain, targets, scratch)
+    }
+
+    fn evaluate_stripe_into(
+        poly: &CircleCoefficients<Self>,
+        domain: CircleDomain,
+        twiddles: &TwiddleTree<Self>,
+        stripe: usize,
+        dst: &mut Col<Self, BaseField>,
+    ) {
+        let fft_log_size = poly.log_size();
+        let len = 1usize << fft_log_size;
+        assert!(domain.log_size() >= fft_log_size);
+        assert_eq!(dst.len(), len);
+        if fft_log_size < MIN_FFT_LOG_SIZE {
+            // Small polynomials go through the CPU path of `evaluate`, as a whole.
+            let full = Self::evaluate(poly, domain, twiddles);
+            Self::copy_block(&full.values, stripe * len, dst, 0, len);
+            return;
+        }
+        // The same twiddle slice as subdomain `stripe` of `evaluate_into`.
+        let line_twiddles = domain_line_twiddles_from_tree(domain, &twiddles.twiddles);
+        let stripe_twiddles = vec![
+            (0..(fft_log_size - 1))
+                .map(|layer_i| {
+                    &line_twiddles[layer_i as usize][stripe << (fft_log_size - 2 - layer_i)
+                        ..(stripe + 1) << (fft_log_size - 2 - layer_i)]
+                })
+                .collect::<Vec<_>>(),
+        ];
+        fft_subdomains_into(poly, dst, &stripe_twiddles);
+    }
+
+    fn evaluate_block_into(
+        poly: &CircleCoefficients<Self>,
+        domain: CircleDomain,
+        twiddles: &TwiddleTree<Self>,
+        log_block: u32,
+        block: usize,
+        dst: &mut Col<Self, BaseField>,
+    ) {
+        evaluate_block_into(poly, domain, twiddles, log_block, block, dst)
+    }
+
+    fn copy_block(
+        src: &Col<Self, BaseField>,
+        src_start: usize,
+        dst: &mut Col<Self, BaseField>,
+        dst_start: usize,
+        len: usize,
+    ) {
+        if src_start % N_LANES == 0 && dst_start % N_LANES == 0 && len % N_LANES == 0 {
+            dst.data[dst_start / N_LANES..(dst_start + len) / N_LANES]
+                .copy_from_slice(&src.data[src_start / N_LANES..(src_start + len) / N_LANES]);
+        } else {
+            for i in 0..len {
+                dst.set(dst_start + i, src.at(src_start + i));
+            }
+        }
+    }
+
+    fn subdomain_twiddles(coset: Coset) -> std::sync::Arc<TwiddleTree<Self>> {
+        let key = CosetCacheKey::from(coset);
+        if let Some(twiddles) = SUBDOMAIN_TWIDDLES.lock().unwrap().get(&key) {
+            return twiddles.clone();
+        }
+        let twiddles = std::sync::Arc::new(Self::precompute_twiddles(coset));
+        SUBDOMAIN_TWIDDLES.lock().unwrap().insert(key, twiddles.clone());
+        twiddles
     }
 
     /// Precomputes the (doubled) twiddles for a given coset tower.
@@ -534,6 +947,120 @@ impl PolyOps for SimdBackend {
     }
 }
 
+/// Evaluates `poly` on `subdomain_twiddles.len()` subdomains of its size, the `i`-th written to
+/// the `i`-th block of `dst`, which must hold all of them.
+fn fft_subdomains_into(
+    poly: &CircleCoefficients<SimdBackend>,
+    dst: &mut BaseColumn,
+    subdomain_twiddles: &[Vec<&[u32]>],
+) {
+    poly.coeffs.assert_valid_storage();
+    dst.assert_valid_storage();
+    let required = subdomain_twiddles.len().checked_mul(1usize << poly.log_size()).unwrap();
+    assert!(dst.len() >= required);
+    // SAFETY: the owned Vecs provide aligned, disjoint storage of the checked sizes.
+    // Every destination word is written; each source word is initialized. The kernel
+    // checks each twiddle layer before its unchecked inner-loop reads.
+    unsafe {
+        rfft::fft_subdomains(
+            transmute::<*const PackedBaseField, *const u32>(poly.coeffs.data.as_ptr()),
+            transmute::<*mut PackedBaseField, *mut u32>(dst.data.as_mut_ptr()),
+            subdomain_twiddles,
+            poly.log_size() as usize,
+        );
+    }
+}
+
+/// Where `transpose_vecs` moves the vector of index `v` of an array of `2^log_n_vecs` vectors:
+/// `(a, b, c)` to `(c, b, a)`, with `|a| = |c| = log_n_vecs / 2`. The map is its own inverse.
+fn transposed_vec_index(v: usize, log_n_vecs: u32) -> usize {
+    let post = log_n_vecs / 2;
+    let n_b = log_n_vecs & 1;
+    let a = v >> (post + n_b);
+    let b = (v >> post) & ((1 << n_b) - 1);
+    let c = v & ((1 << post) - 1);
+    (c << (post + n_b)) | (b << post) | a
+}
+
+/// Writes the evaluation of `poly` on block `block` of `domain`'s bit-reversed order, of
+/// `2^log_block` rows, into `dst`: the evaluation on a subdomain of that size. A block smaller
+/// than the polynomial folds the coefficients first, one top layer of the FFT at a time
+/// (`lo + t * hi` or `lo - t * hi`, `t` the layer's one twiddle for the block), and evaluates the
+/// folded coefficients with an FFT of the block's size; a block of the polynomial's size is
+/// [`PolyOps::evaluate_stripe_into`].
+pub fn evaluate_block_into(
+    poly: &CircleCoefficients<SimdBackend>,
+    domain: CircleDomain,
+    twiddles: &TwiddleTree<SimdBackend>,
+    log_block: u32,
+    block: usize,
+    dst: &mut BaseColumn,
+) {
+    let log_size = poly.log_size();
+    assert!(
+        log_block <= log_size && log_block >= MIN_FFT_LOG_SIZE && log_block < domain.log_size()
+    );
+    assert_eq!(dst.len(), 1 << log_block);
+    if log_block == log_size {
+        return SimdBackend::evaluate_stripe_into(poly, domain, twiddles, block, dst);
+    }
+    let line_twiddles = domain_line_twiddles_from_tree(domain, &twiddles.twiddles);
+    // Fold from the polynomial's size down to the block's.
+    let mut folded: Option<BaseColumn> = None;
+    for level in (log_block + 1..=log_size).rev() {
+        let stripe = block >> (level - log_block);
+        let sign = (block >> (level - 1 - log_block)) & 1;
+        let t = BaseField::from_u32_unchecked(line_twiddles[(level - 2) as usize][stripe] / 2);
+        let t = PackedBaseField::broadcast(if sign == 0 { t } else { -t });
+        let half_vecs = 1usize << (level - 1 - LOG_N_LANES);
+        match &mut folded {
+            None => {
+                // Large coefficients are stored transposed (see `split_at_mid`): read the vector of
+                // natural index `v` from where the transposition put it.
+                let src = &poly.coeffs.data;
+                let log_n_vecs = log_size - LOG_N_LANES;
+                let at = |v: usize| {
+                    if log_size <= CACHED_FFT_LOG_SIZE {
+                        return src[v];
+                    }
+                    src[transposed_vec_index(v, log_n_vecs)]
+                };
+                let mut out = BaseColumn::zeros(1 << (level - 1));
+                parallel_iter!(&mut out.data)
+                    .enumerate()
+                    .for_each(|(i, x)| *x = at(i) + at(i + half_vecs) * t);
+                folded = Some(out);
+            }
+            Some(buf) => {
+                let (lo, hi) = buf.data[..2 * half_vecs].split_at_mut(half_vecs);
+                parallel_iter!(lo).zip(parallel_iter!(hi)).for_each(|(l, h)| *l = *l + *h * t);
+                buf.data.truncate(half_vecs);
+                buf.length = 1 << (level - 1);
+            }
+        }
+    }
+    let mut folded = folded.unwrap();
+    if log_block > CACHED_FFT_LOG_SIZE {
+        // The FFT reads large coefficients transposed.
+        let natural = folded;
+        let log_n_vecs = log_block - LOG_N_LANES;
+        folded = BaseColumn::zeros(1 << log_block);
+        parallel_iter!(&mut folded.data)
+            .enumerate()
+            .for_each(|(i, x)| *x = natural.data[transposed_vec_index(i, log_n_vecs)]);
+    }
+    let folded = CircleCoefficients::<SimdBackend>::new(folded);
+    let stripe_twiddles = vec![
+        (0..(log_block - 1))
+            .map(|layer_i| {
+                &line_twiddles[layer_i as usize]
+                    [block << (log_block - 2 - layer_i)..(block + 1) << (log_block - 2 - layer_i)]
+            })
+            .collect::<Vec<_>>(),
+    ];
+    fft_subdomains_into(&folded, dst, &stripe_twiddles);
+}
+
 fn compute_small_coset_twiddles(coset: Coset) -> TwiddleTree<SimdBackend> {
     let twiddles = slow_precompute_twiddles(coset);
 
@@ -599,6 +1126,297 @@ fn slow_eval_at_point(
         a.swap_with_slice(&mut c[0..n0]);
     }
     fold(poly.coeffs.as_slice(), &mappings)
+}
+
+/// [`PolyOps::evaluate_from_prefix`] for the SIMD backend. Folding a column's evaluation on its
+/// first subdomain with a point's factors (y, x, pi(x), ...) evaluates it at that point
+/// (`CpuBackend::eval_at_point_by_folding`). The 32 points of an aligned block of a stripe share
+/// every factor past the first five, so:
+/// 1. the first five layers (circle and four line layers) are the first five layers of the inverse
+///    FFT, run unfolded once per column (`ifft_lower_with_vecwise`): chunk `c` of 32 values then
+///    holds the 32 partial polynomials at the `c`-th point of the folded domain;
+/// 2. the remaining layers fold pairs of adjacent chunks with each block's shared factor, tile by
+///    tile so that the column is read once for all blocks;
+/// 3. each point combines its block's 32 values with its own five factors.
+/// Everything but the column's values depends only on its size and the rows read, so it is
+/// planned once per size ([`PrefixPlan`]) and shared by every column of that size.
+fn evaluate_from_prefix_simd(
+    prefix: &BaseColumn,
+    log_size: u32,
+    domain: CircleDomain,
+    targets: &[(usize, Vec<usize>)],
+    scratch: &mut BaseColumn,
+) -> Option<Vec<Vec<BaseField>>> {
+    evaluate_from_prefix_mode(prefix, log_size, domain, targets, scratch, bary_tail())
+}
+
+fn evaluate_from_prefix_mode(
+    prefix: &BaseColumn,
+    log_size: u32,
+    domain: CircleDomain,
+    targets: &[(usize, Vec<usize>)],
+    scratch: &mut BaseColumn,
+    bary: bool,
+) -> Option<Vec<Vec<BaseField>>> {
+    if log_size < 10 {
+        return None;
+    }
+    let n = log_size;
+    let plan = PrefixPlan::get(n, domain, targets);
+    // 1. The first five inverse layers, chunk by chunk, in the caller's (pooled) scratch.
+    let n_vecs = 1usize << (n - LOG_N_LANES);
+    let unfolded = &mut scratch.data[..n_vecs];
+    unfolded.copy_from_slice(&prefix.data[..n_vecs]);
+    // The loop body of `ifft::ifft_lower_with_vecwise` for its first five layers.
+    let twiddles = plan.twiddles();
+    for (index, chunk) in unfolded.chunks_exact_mut(2).enumerate() {
+        let (val0, val1) = ifft::vecwise_ibutterflies(
+            chunk[0],
+            chunk[1],
+            std::array::from_fn(|i| twiddles[0][index * 8 + i]),
+            std::array::from_fn(|i| twiddles[1][index * 4 + i]),
+            std::array::from_fn(|i| twiddles[2][index * 2 + i]),
+        );
+        let (val0, val1) =
+            ifft::simd_ibutterfly(val0, val1, std::simd::u32x16::splat(twiddles[3][index]));
+        chunk[0] = val0;
+        chunk[1] = val1;
+    }
+    // 2. The remaining layers, tile by tile, for every block.
+    let n_chunks = 1usize << (n - PrefixPlan::LOW);
+    let tile = 1usize << plan.tile_bits;
+    if bary {
+        // Q722: one weighted accumulate per block, tile by tile so the column is read once.
+        let mut acc = vec![[PackedBaseField::zero(); 2]; plan.blocks.len()];
+        for t in 0..n_chunks >> plan.tile_bits {
+            let src = &unfolded[2 * t * tile..2 * (t + 1) * tile];
+            for (block, acc) in plan.blocks.iter().zip(acc.iter_mut()) {
+                let [mut s0, mut s1] = *acc;
+                for (j, &w) in block.weights[t * tile..(t + 1) * tile].iter().enumerate() {
+                    let w = PackedBaseField::broadcast(w);
+                    s0 += src[2 * j] * w;
+                    s1 += src[2 * j + 1] * w;
+                }
+                *acc = [s0, s1];
+            }
+        }
+        let mut out: Vec<Vec<BaseField>> =
+            targets.iter().map(|(_, rows)| vec![BaseField::zero(); rows.len()]).collect();
+        for (block, acc) in plan.blocks.iter().zip(acc) {
+            let values: Vec<BaseField> = acc.iter().flat_map(|p| p.to_array()).collect();
+            for (k, own) in block.rows.clone().zip(&block.own) {
+                out[block.target][k] = fold(&values, own) * plan.scale;
+            }
+        }
+        return Some(out);
+    }
+    let mut level: Vec<Vec<[PackedBaseField; 2]>> =
+        plan.blocks.iter().map(|_| Vec::with_capacity(n_chunks >> plan.tile_bits)).collect();
+    let mut cur = vec![[PackedBaseField::zero(); 2]; tile / 2];
+    for t in 0..n_chunks >> plan.tile_bits {
+        let src = &unfolded[2 * t * tile..2 * (t + 1) * tile];
+        for (block, level) in plan.blocks.iter().zip(level.iter_mut()) {
+            // The first layer reads the unfolded chunks in place.
+            let coeffs = &block.coeffs[0][t * tile / 2..(t + 1) * tile / 2];
+            for (i, (out, &c)) in cur.iter_mut().zip(coeffs).enumerate() {
+                let c = PackedBaseField::broadcast(c);
+                let (a0, a1, b0, b1) = (src[4 * i], src[4 * i + 1], src[4 * i + 2], src[4 * i + 3]);
+                *out = [(a0 + b0) + (a0 - b0) * c, (a1 + b1) + (a1 - b1) * c];
+            }
+            let mut len = tile / 2;
+            for layer in 1..plan.tile_bits as usize {
+                let base = (t * tile) >> (layer + 1);
+                let coeffs = &block.coeffs[layer][base..base + len / 2];
+                for i in 0..len / 2 {
+                    let c = PackedBaseField::broadcast(coeffs[i]);
+                    let [a0, a1] = cur[2 * i];
+                    let [b0, b1] = cur[2 * i + 1];
+                    cur[i] = [(a0 + b0) + (a0 - b0) * c, (a1 + b1) + (a1 - b1) * c];
+                }
+                len /= 2;
+            }
+            level.push(cur[0]);
+        }
+    }
+    // 3. The layers above the tiles, then each point's own factors.
+    let mut out: Vec<Vec<BaseField>> =
+        targets.iter().map(|(_, rows)| vec![BaseField::zero(); rows.len()]).collect();
+    for (block, mut level) in plan.blocks.iter().zip(level) {
+        let mut len = level.len();
+        for layer in plan.tile_bits as usize..(n - PrefixPlan::LOW) as usize {
+            for i in 0..len / 2 {
+                let c = PackedBaseField::broadcast(block.coeffs[layer][i]);
+                let [a0, a1] = level[2 * i];
+                let [b0, b1] = level[2 * i + 1];
+                level[i] = [(a0 + b0) + (a0 - b0) * c, (a1 + b1) + (a1 - b1) * c];
+            }
+            len /= 2;
+        }
+        let values: Vec<BaseField> = level[0].iter().flat_map(|p| p.to_array()).collect();
+        for (k, own) in block.rows.clone().zip(&block.own) {
+            out[block.target][k] = fold(&values, own) * plan.scale;
+        }
+    }
+    Some(out)
+}
+
+/// The column-independent part of [`evaluate_from_prefix_simd`] for one column size and set of
+/// rows: the subdomain's inverse twiddles and, per block, the shared factor times the twiddle of
+/// every pair of every folded layer, and each point's own five factors.
+// Coset fields are public and conjugation reverses its step. Key the complete
+// identity, including redundant point/index fields, rather than assuming that a
+// starting index and size uniquely determine the traversal.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CosetCacheKey {
+    initial_index: usize,
+    initial: CirclePoint<BaseField>,
+    step_size: usize,
+    step: CirclePoint<BaseField>,
+    log_size: u32,
+}
+
+impl From<Coset> for CosetCacheKey {
+    fn from(coset: Coset) -> Self {
+        Self {
+            initial_index: coset.initial_index.0,
+            initial: coset.initial,
+            step_size: coset.step_size.0,
+            step: coset.step,
+            log_size: coset.log_size,
+        }
+    }
+}
+
+type SubdomainTwiddles =
+    std::collections::HashMap<CosetCacheKey, std::sync::Arc<TwiddleTree<SimdBackend>>>;
+/// The twiddles of the subdomains striped trees regrow or decommit on.
+static SUBDOMAIN_TWIDDLES: std::sync::LazyLock<std::sync::Mutex<SubdomainTwiddles>> =
+    std::sync::LazyLock::new(Default::default);
+// Equality compares the complete public plan input, not just a 64-bit fingerprint.
+type PrefixPlanKey = (u32, CosetCacheKey, Vec<(usize, Vec<usize>)>);
+/// The decommit plans of [`PrefixPlan::get`], by column size, domain and rows.
+static PREFIX_PLANS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrefixPlanKey, std::sync::Arc<PrefixPlan>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Drops the striped trees' cached subdomain twiddles and decommit plans: called when a proof's
+/// decommitment is done, so that one leg's caches do not stay resident under the next leg.
+pub fn clear_stripe_caches() {
+    SUBDOMAIN_TWIDDLES.lock().unwrap().clear();
+    PREFIX_PLANS.lock().unwrap().clear();
+}
+
+struct PrefixPlan {
+    sub_twiddles: std::sync::Arc<TwiddleTree<SimdBackend>>,
+    subdomain: CircleDomain,
+    tile_bits: u32,
+    blocks: Vec<PrefixBlock>,
+    scale: BaseField,
+}
+
+struct PrefixBlock {
+    target: usize,
+    rows: std::ops::Range<usize>,
+    /// `coeffs[layer][pair]`: the block's factor of folded layer `layer` (line layer 5 + layer)
+    /// times that layer's inverse twiddle of pair `pair`.
+    coeffs: Vec<Vec<BaseField>>,
+    /// Each point's own factors, highest first (`pi^3(x), ..., x, y`), as `fold` takes them.
+    own: Vec<[BaseField; 5]>,
+    /// Q722: the folded layers as one weighted sum. A fold `(a + b) + (a - b) c` is
+    /// `a (1 + c) + b (1 - c)`, so the top value is `sum_i weights[i] * chunk_i`, the weight of
+    /// chunk `i` being the product of its `(1 +- c)` along its path. Exact: the same field
+    /// operations, reassociated. Empty unless the bary tail is on.
+    weights: Vec<BaseField>,
+}
+
+/// Whether the decommit evaluates the folded layers as one weighted sum per block (Q722).
+fn bary_tail() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| true);
+    *ON
+}
+
+/// The weight of every chunk under the fold coefficients `coeffs[layer][pair]` (layer 0 pairs
+/// chunks), expanded top-down from the single top value.
+fn fold_weights(coeffs: &[Vec<BaseField>]) -> Vec<BaseField> {
+    let one = BaseField::from(1u32);
+    let mut w = vec![one];
+    for layer in coeffs.iter().rev() {
+        debug_assert_eq!(layer.len(), w.len());
+        w = w.iter().zip(layer).flat_map(|(&w, &c)| [w * (one + c), w * (one - c)]).collect();
+    }
+    w
+}
+
+impl PrefixPlan {
+    const LOW: u32 = 5;
+
+    fn twiddles(&self) -> Vec<&[u32]> {
+        domain_line_twiddles_from_tree(self.subdomain, &self.sub_twiddles.itwiddles)
+    }
+
+    fn get(n: u32, domain: CircleDomain, targets: &[(usize, Vec<usize>)]) -> std::sync::Arc<Self> {
+        let key = (n, CosetCacheKey::from(domain.half_coset), targets.to_vec());
+        if let Some(plan) = PREFIX_PLANS.lock().unwrap().get(&key) {
+            return plan.clone();
+        }
+        // Planned outside the lock: planning may run on the thread pool, whose other workers may
+        // be waiting for this lock (a blocking lock held across a join deadlocks).
+        let plan = std::sync::Arc::new(Self::new(n, domain, targets));
+        PREFIX_PLANS.lock().unwrap().entry(key).or_insert(plan).clone()
+    }
+
+    fn new(n: u32, domain: CircleDomain, targets: &[(usize, Vec<usize>)]) -> Self {
+        let low = Self::LOW;
+        let subdomain = domain.split(domain.log_size() - n).0;
+        let sub_twiddles = SimdBackend::subdomain_twiddles(subdomain.half_coset);
+        let twiddles = domain_line_twiddles_from_tree(subdomain, &sub_twiddles.itwiddles);
+        let mut blocks = vec![];
+        for (target, (stripe, rows)) in targets.iter().enumerate() {
+            let mut start = 0;
+            for block in rows.chunk_by(|a, b| a >> low == b >> low) {
+                let factors = block
+                    .iter()
+                    .map(|&row| {
+                        let point =
+                            domain.at(bit_reverse_index((stripe << n) + row, domain.log_size()));
+                        let mut x = point.x;
+                        let mut factors = vec![point.y];
+                        for _ in 1..n {
+                            factors.push(x);
+                            x = CirclePoint::double_x(x);
+                        }
+                        factors
+                    })
+                    .collect::<Vec<_>>();
+                let coeffs: Vec<Vec<BaseField>> = (0..(n - low) as usize)
+                    .map(|layer| {
+                        let alpha = factors[0][low as usize + layer];
+                        twiddles[low as usize - 1 + layer]
+                            .iter()
+                            .map(|&dbl| alpha * BaseField::from_u32_unchecked(dbl >> 1))
+                            .collect()
+                    })
+                    .collect();
+                let weights = if bary_tail() { fold_weights(&coeffs) } else { vec![] };
+                blocks.push(PrefixBlock {
+                    target,
+                    rows: start..start + block.len(),
+                    weights,
+                    coeffs,
+                    own: factors.iter().map(|f| [f[4], f[3], f[2], f[1], f[0]]).collect(),
+                });
+                start += block.len();
+            }
+        }
+        drop(twiddles);
+        Self {
+            sub_twiddles,
+            subdomain,
+            tile_bits: 6.min(n - low),
+            blocks,
+            scale: BaseField::from(1u32 << n).inverse(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -883,5 +1701,253 @@ mod tests {
 
             assert_eq!(cpu_weights.to_vec(), simd_weights.to_vec(), "log_size = {log_size}");
         }
+    }
+}
+
+#[cfg(test)]
+mod safety_review_tests {
+    use super::*;
+
+    #[test]
+    fn cached_twiddles_preserve_complete_coset_identity() {
+        clear_stripe_caches();
+        let conjugate = CanonicCoset::new(10).half_coset().conjugate();
+        let forward = Coset::new(conjugate.initial_index, conjugate.log_size);
+        assert_ne!(conjugate, forward);
+        for coset in [conjugate, forward, conjugate, forward] {
+            let cached = SimdBackend::subdomain_twiddles(coset);
+            let reference = SimdBackend::precompute_twiddles(coset);
+            assert_eq!(cached.root_coset, coset);
+            assert_eq!(cached.twiddles, reference.twiddles);
+            assert_eq!(cached.itwiddles, reference.itwiddles);
+        }
+        clear_stripe_caches();
+    }
+
+    fn values(log_size: u32, pattern: usize) -> Vec<BaseField> {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        (0..1usize << log_size)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                match pattern {
+                    0 => BaseField::from((seed % crate::core::fields::m31::P as u64) as u32),
+                    1 => BaseField::from(crate::core::fields::m31::P - 1 - (i as u32 % 17)),
+                    _ => BaseField::from((i == 0) as u32),
+                }
+            })
+            .collect()
+    }
+
+    fn fft_matrix() {
+        for n in [5, 16, 17, 18] {
+            let domain = CanonicCoset::new(n).circle_domain();
+            let extended = CanonicCoset::new(n + 1).circle_domain();
+            let twiddles = SimdBackend::precompute_twiddles(extended.half_coset);
+            for pattern in 0..3 {
+                let input = values(n, pattern);
+                let cpu = CircleEvaluation::<CpuBackend, BaseField, BitReversedOrder>::new(
+                    domain,
+                    input.clone(),
+                )
+                .interpolate();
+                let eval = CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+                    domain,
+                    BaseColumn::from_cpu(&input),
+                );
+                let regular = eval.clone().interpolate_with_twiddles(&twiddles);
+                let pool = BaseColumnPool::new();
+                // Exercise out-of-place inverse FFT with a reused, nonzero buffer.
+                pool.give_back(n, BaseColumn::from_cpu(&vec![BaseField::from(123); 1 << n]));
+                let pooled = SimdBackend::interpolate_pooled(eval, &twiddles, &pool);
+                assert_eq!(
+                    regular.coeffs.to_cpu(),
+                    pooled.coeffs.to_cpu(),
+                    "pooled n={n}, pattern={pattern}"
+                );
+                let expected = cpu.evaluate(extended).values;
+                assert_eq!(
+                    pooled.evaluate_with_twiddles(extended, &twiddles).values.to_cpu(),
+                    expected,
+                    "CPU n={n}, pattern={pattern}"
+                );
+                // Preserve every SIMD word just outside the raw kernel's destination.
+                let refs = domain_line_twiddles_from_tree(extended, &twiddles.twiddles);
+                let subdomains: Vec<_> = (0..2)
+                    .map(|i| {
+                        (0..n - 1)
+                            .map(|layer| {
+                                &refs[layer as usize]
+                                    [i << (n - 2 - layer)..(i + 1) << (n - 2 - layer)]
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let sentinel = PackedBaseField::broadcast(BaseField::from(987));
+                let mut dst = BaseColumn::zeros(extended.size() + 2 * N_LANES);
+                dst.data.fill(sentinel);
+                // SAFETY: both arrays are aligned, initialized and disjoint. The middle
+                // range has exactly two complete subdomains, guarded by a vector at each end.
+                unsafe {
+                    rfft::fft_subdomains(
+                        pooled.coeffs.data.as_ptr().cast(),
+                        dst.data.as_mut_ptr().add(1).cast(),
+                        &subdomains,
+                        n as usize,
+                    )
+                };
+                assert_eq!(dst.data[0].to_array(), sentinel.to_array());
+                assert_eq!(dst.data.last().unwrap().to_array(), sentinel.to_array());
+                for (actual, expected) in
+                    dst.to_cpu()[N_LANES..N_LANES + extended.size()].iter().zip(&expected)
+                {
+                    assert_eq!(actual, expected);
+                }
+                // Block folding must respect the large-coefficient transpose on both sides
+                // of the cache threshold, including the first and last destination blocks.
+                for log_block in [5, 16, 17].into_iter().filter(|&b| b <= n) {
+                    for block in [0, 1, (1usize << (n + 1 - log_block)) - 1] {
+                        let mut out = BaseColumn::zeros(1 << log_block);
+                        evaluate_block_into(
+                            &pooled, extended, &twiddles, log_block, block, &mut out,
+                        );
+                        assert_eq!(
+                            out.to_cpu(),
+                            expected[block << log_block..(block + 1) << log_block],
+                            "block n={n}, log_block={log_block}, block={block}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fft_cpu_matrix_and_destination_canaries() {
+        fft_matrix();
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn fft_cpu_matrix_on_one_and_four_workers() {
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(fft_matrix);
+        }
+    }
+
+    #[test]
+    fn prefix_reconstruction_matches_full_fft() {
+        for n in [10, 11, 16, 17] {
+            let domain = CanonicCoset::new(n + 2).circle_domain();
+            let twiddles = SimdBackend::precompute_twiddles(domain.half_coset);
+            let poly = CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+                CanonicCoset::new(n).circle_domain(),
+                BaseColumn::from_cpu(&values(n, 0)),
+            )
+            .interpolate();
+            let full = poly.evaluate_with_twiddles(domain, &twiddles).values;
+            let prefix = BaseColumn::from_cpu(&full.to_cpu()[..1 << n]);
+            let targets: Vec<_> = [0, 1, 3]
+                .into_iter()
+                .map(|stripe| (stripe, vec![0, 1, 15, 16, 31, 32, (1 << n) - 2, (1 << n) - 1]))
+                .chain([(2, vec![])])
+                .collect();
+            let expected: Vec<Vec<_>> = targets
+                .iter()
+                .map(|(stripe, rows)| rows.iter().map(|row| full.at((stripe << n) + row)).collect())
+                .collect();
+            for bary in [false, true] {
+                let mut scratch = BaseColumn::zeros(1 << n);
+                assert_eq!(
+                    evaluate_from_prefix_mode(&prefix, n, domain, &targets, &mut scratch, bary)
+                        .unwrap(),
+                    expected
+                );
+            }
+            clear_stripe_caches();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid SIMD column storage")]
+    fn malformed_fft_destination_is_rejected() {
+        let poly = CircleCoefficients::<SimdBackend>::new(BaseColumn::zeros(32));
+        let domain = CanonicCoset::new(6).circle_domain();
+        let twiddles = SimdBackend::precompute_twiddles(domain.half_coset);
+        let dst = BaseColumn { data: vec![], length: 64 };
+        SimdBackend::evaluate_into(&poly, domain, &twiddles, dst);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid SIMD column storage")]
+    fn malformed_interpolation_storage_is_rejected() {
+        let domain = CanonicCoset::new(17).circle_domain();
+        let eval = CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+            domain,
+            BaseColumn { data: vec![], length: domain.size() },
+        );
+        eval.interpolate();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid SIMD column storage")]
+    fn malformed_pooled_storage_is_rejected() {
+        let domain = CanonicCoset::new(17).circle_domain();
+        let twiddles = SimdBackend::precompute_twiddles(domain.half_coset);
+        let pool = BaseColumnPool::new();
+        pool.give_back(17, BaseColumn { data: vec![], length: domain.size() });
+        let eval = CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+            domain,
+            BaseColumn::zeros(domain.size()),
+        );
+        SimdBackend::interpolate_pooled(eval, &twiddles, &pool);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid FFT twiddle layer size")]
+    fn truncated_forward_twiddles_are_rejected() {
+        let domain = CanonicCoset::new(17).circle_domain();
+        let twiddles = SimdBackend::precompute_twiddles(domain.half_coset);
+        let mut refs = domain_line_twiddles_from_tree(domain, &twiddles.twiddles);
+        refs[1] = &[];
+        let src = BaseColumn::zeros(domain.size());
+        let mut dst = BaseColumn::zeros(domain.size());
+        // SAFETY: aligned, initialized, disjoint arrays of the stated size. The
+        // malformed twiddle metadata must be rejected before unchecked reads.
+        unsafe {
+            rfft::fft_subdomains(
+                src.data.as_ptr().cast(),
+                dst.data.as_mut_ptr().cast(),
+                &[refs],
+                17,
+            )
+        };
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid FFT twiddle layer size")]
+    fn truncated_inverse_twiddles_are_rejected() {
+        let domain = CanonicCoset::new(17).circle_domain();
+        let twiddles = SimdBackend::precompute_twiddles(domain.half_coset);
+        let mut refs = domain_line_twiddles_from_tree(domain, &twiddles.itwiddles);
+        refs[1] = &[];
+        let src = BaseColumn::zeros(domain.size());
+        let mut dst = BaseColumn::zeros(domain.size());
+        // SAFETY: valid, initialized, aligned and disjoint arrays; malformed twiddle
+        // metadata must be rejected before any unchecked access or output store.
+        unsafe {
+            ifft::ifft_out_of_place(
+                src.data.as_ptr().cast(),
+                dst.data.as_mut_ptr().cast(),
+                &refs,
+                17,
+                PackedBaseField::one(),
+            )
+        };
     }
 }

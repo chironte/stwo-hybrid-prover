@@ -11,18 +11,21 @@ use stwo::core::pcs::TreeVec;
 use stwo::core::poly::circle::{CanonicCoset, CircleDomain};
 use stwo::core::utils::bit_reverse;
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::backend::simd::column::VeryPackedSecureColumnByCoords;
+use stwo::prover::backend::simd::circle::evaluate_block_into;
+use stwo::prover::backend::simd::column::{BaseColumn, VeryPackedSecureColumnByCoordsMutSlice};
 use stwo::prover::backend::simd::m31::LOG_N_LANES;
 use stwo::prover::backend::simd::very_packed_m31::{LOG_N_VERY_PACKED_ELEMS, VeryPackedBaseField};
-use stwo::prover::backend::{Backend, CpuBackend};
+use stwo::prover::backend::{Backend, Column, CpuBackend};
 use stwo::prover::poly::BitReversedOrder;
-use stwo::prover::poly::circle::CircleEvaluation;
+use stwo::prover::poly::circle::{CircleEvaluation, PolyOps};
+use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::secure_column::SecureColumnByCoords;
 use stwo::prover::{ComponentProver, DomainEvaluationAccumulator, EvaluationMode, Poly, Trace};
 use tracing::{Level, span};
 
 use super::{CpuDomainEvaluator, SimdDomainEvaluator};
-use crate::{FrameworkComponent, FrameworkEval, PREPROCESSED_TRACE_IDX};
+use crate::logup::LogupAtRow;
+use crate::{FrameworkComponent, FrameworkEval, INTERACTION_TRACE_IDX, PREPROCESSED_TRACE_IDX};
 
 const CHUNK_SIZE: usize = 1;
 
@@ -39,6 +42,7 @@ fn get_trace_columns<'a, B: Backend>(
     component_polys: TreeVec<Vec<&'a &Poly<B>>>,
     eval_domain: CircleDomain,
     mode: EvaluationMode,
+    twiddles: Option<&TwiddleTree<B>>,
 ) -> TreeVec<Vec<Cow<'a, CircleEvaluation<B, BaseField, BitReversedOrder>>>> {
     match mode {
         EvaluationMode::SubDomain { .. } => {
@@ -53,7 +57,14 @@ fn get_trace_columns<'a, B: Backend>(
         }
         EvaluationMode::ExtendToEvalDomain => {
             let _span = span!(Level::INFO, "Constraint Extension").entered();
-            let twiddles = B::precompute_twiddles(eval_domain.half_coset);
+            let owned;
+            let twiddles = match twiddles {
+                Some(twiddles) => twiddles,
+                None => {
+                    owned = B::precompute_twiddles(eval_domain.half_coset);
+                    &owned
+                }
+            };
             #[cfg(not(feature = "parallel"))]
             {
                 component_polys.as_cols_ref().map_cols(|col| {
@@ -80,13 +91,7 @@ fn get_constraint_quotient_inputs<'a, E: FrameworkEval, B: Backend>(
 ) -> ConstraintQuotientInputs<'a, B> {
     let max_constraint_log_degree_bound = component.max_constraint_log_degree_bound();
     let trace_domain = CanonicCoset::new(component.eval.log_size());
-
-    let mut component_polys = trace.polys.sub_tree(&component.trace_locations);
-    component_polys[PREPROCESSED_TRACE_IDX] = component
-        .preprocessed_column_indices
-        .iter()
-        .map(|idx| &trace.polys[PREPROCESSED_TRACE_IDX][*idx])
-        .collect();
+    let component_polys = get_component_polys(component, trace);
 
     let eval_domain = match mode {
         EvaluationMode::SubDomain { log_expansion } => {
@@ -96,17 +101,51 @@ fn get_constraint_quotient_inputs<'a, E: FrameworkEval, B: Backend>(
             CanonicCoset::new(max_constraint_log_degree_bound).circle_domain()
         }
     };
-    let trace = get_trace_columns(component_polys, eval_domain, mode);
+    let trace = get_trace_columns(component_polys, eval_domain, mode, trace.twiddles);
 
-    // Denom inverses.
+    let denom_inv = get_denom_inv(trace_domain, eval_domain);
+    ConstraintQuotientInputs { eval_domain, trace_domain, trace, denom_inv }
+}
+
+/// The component's trace polynomials, with its preprocessed columns picked out.
+fn get_component_polys<'a, E: FrameworkEval, B: Backend>(
+    component: &FrameworkComponent<E>,
+    trace: &'a Trace<'a, B>,
+) -> TreeVec<Vec<&'a &'a Poly<B>>> {
+    let mut component_polys = trace.polys.sub_tree(&component.trace_locations);
+    component_polys[PREPROCESSED_TRACE_IDX] = component
+        .preprocessed_column_indices
+        .iter()
+        .map(|idx| &trace.polys[PREPROCESSED_TRACE_IDX][*idx])
+        .collect();
+    component_polys
+}
+
+/// The inverses of the trace domain's vanishing polynomial on the cosets of the evaluation
+/// domain, bit-reversed.
+fn get_denom_inv(trace_domain: CanonicCoset, eval_domain: CircleDomain) -> Vec<BaseField> {
     let log_expand = eval_domain.log_size() - trace_domain.log_size();
     let mut denom_inv = (0..1 << log_expand)
         .map(|i| coset_vanishing(trace_domain.coset(), eval_domain.at(i)).inverse())
         .collect_vec();
     bit_reverse(&mut denom_inv);
-
-    ConstraintQuotientInputs { eval_domain, trace_domain, trace, denom_inv }
+    denom_inv
 }
+
+/// Windowed components are evaluated over `2^LOG_N_BLOCKS` blocks of the evaluation domain
+/// ([`FrameworkComponent::evaluate_in_blocks`]).
+const LOG_N_BLOCKS: u32 = 2;
+
+/// The most bytes of columns that one block of [`FrameworkComponent::evaluate_in_blocks`] holds
+/// (the columns that are not read at a mask offset); a wider component takes more, smaller
+/// blocks.
+const BLOCK_COLUMNS_BYTES: usize = 96 << 20;
+/// At most `2^MAX_LOG_N_BLOCKS` blocks: each block folds every column's coefficients again.
+const MAX_LOG_N_BLOCKS: u32 = 5;
+
+/// The smallest evaluation domain that [`FrameworkComponent::evaluate_in_blocks`] evaluates
+/// block by block; smaller components extend at once, as before.
+const PARITY_MIN_LOG_SIZE: u32 = 20;
 
 impl<E: FrameworkEval + Sync> ComponentProver<SimdBackend> for FrameworkComponent<E> {
     fn evaluate_constraint_quotients_on_domain(
@@ -116,6 +155,23 @@ impl<E: FrameworkEval + Sync> ComponentProver<SimdBackend> for FrameworkComponen
     ) {
         if self.n_constraints() == 0 {
             return;
+        }
+        let eval_log_size = self.max_constraint_log_degree_bound();
+        if matches!(evaluation_accumulator.evaluation_mode(), EvaluationMode::ExtendToEvalDomain)
+            && eval_log_size == self.eval.log_size() + 1
+            && eval_log_size >= PARITY_MIN_LOG_SIZE
+        {
+            // Enough blocks that one block of the columns evaluated per block stays under
+            // `BLOCK_COLUMNS_BYTES`: the window of a wide component is its blocks' columns.
+            let n_block_columns = self.n_block_columns(trace);
+            let mut log_n_blocks = LOG_N_BLOCKS;
+            while log_n_blocks < MAX_LOG_N_BLOCKS
+                && n_block_columns * (4usize << (eval_log_size - log_n_blocks))
+                    > BLOCK_COLUMNS_BYTES
+            {
+                log_n_blocks += 1;
+            }
+            return self.evaluate_in_blocks(trace, evaluation_accumulator, log_n_blocks);
         }
 
         let ConstraintQuotientInputs { eval_domain, trace_domain, trace, denom_inv } =
@@ -144,51 +200,245 @@ impl<E: FrameworkEval + Sync> ComponentProver<SimdBackend> for FrameworkComponen
             return;
         }
 
-        let col = unsafe { VeryPackedSecureColumnByCoords::transform_under_mut(accum.col) };
+        let trace_cols = trace.as_cols_ref().map_cols(|c| c.as_ref());
+        self.accumulate_rows(
+            &trace_cols,
+            accum.col,
+            &accum.random_coeff_powers,
+            eval_domain.log_size(),
+            &denom_inv,
+            None,
+            0,
+        );
+    }
+}
 
-        let range = 0..(1 << (eval_domain.log_size() - LOG_N_LANES - LOG_N_VERY_PACKED_ELEMS));
+impl<E: FrameworkEval + Sync> FrameworkComponent<E> {
+    /// The number of this component's trace columns that [`Self::evaluate_in_blocks`] evaluates
+    /// block by block: those not read at a nonzero mask offset.
+    fn n_block_columns(&self, trace: &Trace<'_, SimdBackend>) -> usize {
+        let component_polys = get_component_polys(self, trace);
+        let mask = self.shifted_columns();
+        component_polys
+            .iter()
+            .enumerate()
+            .map(|(t, polys)| match mask.get(t) {
+                Some(m) if m.len() == polys.len() => m.iter().filter(|&&shifted| !shifted).count(),
+                Some(m) if m.is_empty() && t == PREPROCESSED_TRACE_IDX => polys.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Adds the constraint quotients of the rows of `col`: every row of the evaluation domain, or
+    /// with `window` the rows of a window of a half coset (see
+    /// [`SimdDomainEvaluator::window`]), in its natural order.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_rows(
+        &self,
+        trace_cols: &TreeVec<Vec<&CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>>,
+        col: &mut SecureColumnByCoords<SimdBackend>,
+        random_coeff_powers: &[SecureField],
+        eval_log_size: u32,
+        denom_inv: &[BaseField],
+        window: Option<(usize, isize)>,
+        block: usize,
+    ) {
+        let range = 0..(col.len() >> (LOG_N_LANES + LOG_N_VERY_PACKED_ELEMS));
 
         #[cfg(not(feature = "parallel"))]
-        let iter = range.step_by(CHUNK_SIZE).zip(col.chunks_mut(CHUNK_SIZE));
+        let iter = range.step_by(CHUNK_SIZE).zip(col.very_packed_chunks_mut(CHUNK_SIZE));
 
         #[cfg(feature = "parallel")]
-        let iter = range.into_par_iter().step_by(CHUNK_SIZE).zip(col.par_chunks_mut(CHUNK_SIZE));
+        let iter = range
+            .into_par_iter()
+            .step_by(CHUNK_SIZE)
+            .zip(col.par_very_packed_chunks_mut(CHUNK_SIZE));
 
         // Define any `self` values outside the loop to prevent the compiler thinking there is a
         // `Sync` requirement on `Self`.
         let self_eval = &self.eval;
-        let self_claimed_sum = self.claimed_sum;
+        let trace_log_size = self_eval.log_size();
+        let cumsum_shift = self.claimed_sum / BaseField::from_u32_unchecked(1 << trace_log_size);
+        let denom_shift = trace_log_size - LOG_N_LANES - LOG_N_VERY_PACKED_ELEMS;
+        // In a window, the coset of the trace domain alternates with the row: the parity of the
+        // natural row is the top bit of the bit-reversed one, which picks the denominator.
+        let window_denom_inv = window
+            .map(|_| VeryPackedBaseField::from_array(std::array::from_fn(|i| denom_inv[i & 1])));
 
-        iter.for_each(|(chunk_idx, mut chunk)| {
-            let trace_cols = trace.as_cols_ref().map_cols(|c| c.as_ref());
-
+        let body = |fracs: &mut Vec<_>,
+                    (chunk_idx, mut chunk): (usize, VeryPackedSecureColumnByCoordsMutSlice<'_>)| {
             for idx_in_chunk in 0..CHUNK_SIZE {
                 let vec_row = chunk_idx * CHUNK_SIZE + idx_in_chunk;
                 // Evaluate constrains at row.
-                let eval = SimdDomainEvaluator::new(
-                    &trace_cols,
+                let mut eval = SimdDomainEvaluator::new_with_logup(
+                    trace_cols,
                     vec_row,
-                    &accum.random_coeff_powers,
-                    trace_domain.log_size(),
-                    eval_domain.log_size(),
-                    self_eval.log_size(),
-                    self_claimed_sum,
+                    random_coeff_powers,
+                    trace_log_size,
+                    eval_log_size,
+                    LogupAtRow::new_with_shift(
+                        INTERACTION_TRACE_IDX,
+                        cumsum_shift,
+                        trace_log_size,
+                        std::mem::take(fracs),
+                    ),
                 );
-                let row_res = self_eval.evaluate(eval).row_res;
+                eval.window = window;
+                eval.block = block;
+                let mut eval = self_eval.evaluate(eval);
+                let row_res = eval.row_res;
+                *fracs = std::mem::take(&mut eval.logup.fracs);
+                fracs.clear();
 
                 // Finalize row.
                 unsafe {
-                    let row_denom_inv = VeryPackedBaseField::broadcast(
-                        denom_inv[vec_row
-                            >> (trace_domain.log_size() - LOG_N_LANES - LOG_N_VERY_PACKED_ELEMS)],
-                    );
+                    let row_denom_inv = window_denom_inv.unwrap_or_else(|| {
+                        VeryPackedBaseField::broadcast(denom_inv[(vec_row + block) >> denom_shift])
+                    });
                     chunk.set_packed(
                         idx_in_chunk,
                         chunk.packed_at(idx_in_chunk) + row_res * row_denom_inv,
                     )
                 }
             }
-        });
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        {
+            let mut fracs = Vec::new();
+            iter.for_each(|item| body(&mut fracs, item));
+        }
+
+        #[cfg(feature = "parallel")]
+        iter.for_each_init(Vec::new, body);
+    }
+
+    /// Evaluates the constraint quotients of a component whose evaluation domain is twice its trace
+    /// domain over `2^log_n_blocks` contiguous blocks of the evaluation
+    /// domain's bit-reversed order instead of windows of its half cosets. A block is a subdomain,
+    /// so each column's block is one small FFT of coefficients folded to its size
+    /// ([`evaluate_block_into`]), with no extension of the whole domain and no reordering. The few
+    /// columns read at a nonzero mask offset (the logup cumulative sums) reach rows of other
+    /// blocks: they are extended to the whole domain once, for every block.
+    fn evaluate_in_blocks(
+        &self,
+        trace: &Trace<'_, SimdBackend>,
+        evaluation_accumulator: &mut DomainEvaluationAccumulator<SimdBackend>,
+        log_n_blocks: u32,
+    ) {
+        let log_size = self.eval.log_size();
+        let trace_domain = CanonicCoset::new(log_size);
+        let eval_domain = CanonicCoset::new(log_size + 1).circle_domain();
+        let component_polys = get_component_polys(self, trace);
+        let denom_inv = get_denom_inv(trace_domain, eval_domain);
+        let [mut accum] =
+            evaluation_accumulator.columns([(eval_domain.log_size(), self.n_constraints())]);
+        accum.random_coeff_powers.reverse();
+        let owned;
+        let twiddles = match trace.twiddles {
+            Some(twiddles) => twiddles,
+            None => {
+                owned = SimdBackend::precompute_twiddles(eval_domain.half_coset);
+                &owned
+            }
+        };
+        let log_block = eval_domain.log_size() - log_n_blocks;
+        let block_len = 1usize << log_block;
+        // Per column of `component_polys`: whether a nonzero mask offset reads it. A tree whose
+        // mask does not match its columns one to one counts as read at an offset (extended whole).
+        let mask = self.shifted_columns();
+        let shifted = TreeVec::new(
+            component_polys
+                .iter()
+                .enumerate()
+                .map(|(t, polys)| match mask.get(t) {
+                    Some(m) if m.len() == polys.len() => m.clone(),
+                    // Preprocessed columns are read through their own accessor, at offset 0 (a
+                    // block column read at an offset would index past its end and panic).
+                    Some(m) if m.is_empty() && t == PREPROCESSED_TRACE_IDX => {
+                        vec![false; polys.len()]
+                    }
+                    _ => vec![true; polys.len()],
+                })
+                .collect(),
+        );
+        fn coefficients(
+            poly: &Poly<SimdBackend>,
+        ) -> Cow<'_, stwo::prover::poly::circle::CircleCoefficients<SimdBackend>> {
+            match &poly.coeffs {
+                Some(coeffs) => Cow::Borrowed(coeffs),
+                None => Cow::Owned(poly.regrown_coefficients()),
+            }
+        }
+        // The shifted columns, extended to the whole domain.
+        let whole = component_polys.as_cols_ref().zip_cols(shifted.as_cols_ref()).map_cols(
+            |(poly, shifted): (&&&Poly<SimdBackend>, &bool)| {
+                shifted.then(|| poly.get_evaluation_on_domain(eval_domain, &twiddles))
+            },
+        );
+        // A block's column buffers are reused by the next block (no fresh pages).
+        let spare = std::sync::Mutex::new(Vec::<BaseColumn>::new());
+        for block in 0..1usize << log_n_blocks {
+            let fill = |(poly, whole): (
+                &&&Poly<SimdBackend>,
+                &Option<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+            )| {
+                if whole.is_some() {
+                    return None;
+                }
+                let mut values =
+                    spare.lock().unwrap().pop().unwrap_or_else(|| BaseColumn::zeros(block_len));
+                evaluate_block_into(
+                    &coefficients(**poly),
+                    eval_domain,
+                    &twiddles,
+                    log_block,
+                    block,
+                    &mut values,
+                );
+                let mut evaluation =
+                    CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+                        CanonicCoset::new(1).circle_domain(),
+                        BaseColumn::zeros(2),
+                    );
+                evaluation.values = values;
+                Some(evaluation)
+            };
+            #[cfg(not(feature = "parallel"))]
+            let blocks = component_polys.as_cols_ref().zip_cols(whole.as_cols_ref()).map_cols(fill);
+            #[cfg(feature = "parallel")]
+            let blocks =
+                component_polys.as_cols_ref().zip_cols(whole.as_cols_ref()).par_map_cols(fill);
+            let columns = blocks.as_cols_ref().zip_cols(whole.as_cols_ref()).map_cols(
+                |(block, whole): (
+                    &Option<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+                    &Option<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+                )| block.as_ref().or(whole.as_ref()).unwrap(),
+            );
+            let mut rows = SecureColumnByCoords::<SimdBackend>::zeros(block_len);
+            self.accumulate_rows(
+                &columns,
+                &mut rows,
+                &accum.random_coeff_powers,
+                eval_domain.log_size(),
+                &denom_inv,
+                None,
+                block * block_len >> (LOG_N_LANES + LOG_N_VERY_PACKED_ELEMS),
+            );
+            drop(columns);
+            spare.lock().unwrap().extend(
+                blocks.0.into_iter().flatten().flatten().map(|evaluation| evaluation.values),
+            );
+            for (dst, src) in accum.col.columns.iter_mut().zip(&rows.columns) {
+                let dst = &mut dst.as_mut_slice()[block * block_len..][..block_len];
+                #[cfg(not(feature = "parallel"))]
+                let pairs = dst.iter_mut().zip(src.as_slice());
+                #[cfg(feature = "parallel")]
+                let pairs = dst.par_iter_mut().zip(src.as_slice().par_iter());
+                pairs.for_each(|(dst, src)| *dst += *src);
+            }
+        }
     }
 }
 
@@ -265,4 +515,85 @@ fn accumulate_pointwise_cpu<E: FrameworkEval>(
         res.set(row, accum.at(row) + row_res * row_denom_inv)
     }
     res
+}
+
+#[cfg(test)]
+mod safety_review_tests {
+    use super::*;
+    use crate::{EvalAtRow, TraceLocationAllocator};
+
+    struct WithShift(u32);
+    impl FrameworkEval for WithShift {
+        fn log_size(&self) -> u32 {
+            self.0
+        }
+        fn max_constraint_log_degree_bound(&self) -> u32 {
+            self.0 + 1
+        }
+        fn evaluate<T: EvalAtRow>(&self, mut eval: T) -> T {
+            let a = eval.next_trace_mask();
+            let [prev, cur, next] = eval.next_interaction_mask(1, [-1, 0, 1]);
+            eval.add_constraint(a + prev + next - cur);
+            eval
+        }
+    }
+
+    #[test]
+    fn blocked_constraints_match_full_cpu_with_shifted_columns() {
+        let n = 19; // Eval domain 2^20 activates the block path used by large components.
+        let domain = CanonicCoset::new(n).circle_domain();
+        let extended = CanonicCoset::new(n + 1).circle_domain();
+        let component = FrameworkComponent::new(
+            &mut TraceLocationAllocator::default(),
+            WithShift(n),
+            SecureField::from(0),
+        );
+        let simd_twiddles = SimdBackend::precompute_twiddles(extended.half_coset);
+        let cpu_twiddles = CpuBackend::precompute_twiddles(extended.half_coset);
+        let values =
+            (0..1usize << n).map(|i| BaseField::from(i * i + 13 * i + 1)).collect::<Vec<_>>();
+        let cpu_coeffs = CircleEvaluation::<CpuBackend, BaseField, BitReversedOrder>::new(
+            domain,
+            values.clone(),
+        )
+        .interpolate();
+        let cpu_polys = [
+            Poly::new(Some(cpu_coeffs.clone()), cpu_coeffs.evaluate(extended)),
+            Poly::new(Some(cpu_coeffs.clone()), cpu_coeffs.evaluate(extended)),
+        ];
+        let simd_coeffs = CircleEvaluation::<SimdBackend, BaseField, BitReversedOrder>::new(
+            domain,
+            BaseColumn::from_cpu(&values),
+        )
+        .interpolate();
+        let simd_polys = [
+            Poly::new(Some(simd_coeffs.clone()), simd_coeffs.evaluate(extended)),
+            Poly::new(Some(simd_coeffs.clone()), simd_coeffs.evaluate(extended)),
+        ];
+        let cpu_trace = Trace {
+            polys: TreeVec::new(vec![vec![], cpu_polys.iter().collect()]),
+            twiddles: Some(&cpu_twiddles),
+        };
+        let simd_trace = Trace {
+            polys: TreeVec::new(vec![vec![], simd_polys.iter().collect()]),
+            twiddles: Some(&simd_twiddles),
+        };
+        let mut cpu = DomainEvaluationAccumulator::new(
+            SecureField::from(9),
+            n + 1,
+            1,
+            EvaluationMode::ExtendToEvalDomain,
+        );
+        let mut simd = DomainEvaluationAccumulator::new(
+            SecureField::from(9),
+            n + 1,
+            1,
+            EvaluationMode::ExtendToEvalDomain,
+        );
+        <FrameworkComponent<_> as ComponentProver<CpuBackend>>::evaluate_constraint_quotients_on_domain(&component, &cpu_trace, &mut cpu);
+        <FrameworkComponent<_> as ComponentProver<SimdBackend>>::evaluate_constraint_quotients_on_domain(&component, &simd_trace, &mut simd);
+        let cpu = cpu.into_sub_accumulations().pop().unwrap().unwrap().to_cpu();
+        let simd = simd.into_sub_accumulations().pop().unwrap().unwrap().to_cpu();
+        assert_eq!(cpu.columns, simd.columns);
+    }
 }

@@ -18,7 +18,7 @@ use stwo::core::pcs::{TreeSubspan, TreeVec};
 use stwo::core::poly::circle::CanonicCoset;
 use stwo::core::utils::{bit_reverse, bit_reverse_index, coset_index_to_circle_domain_index};
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::backend::simd::column::{SecureColumn, VeryPackedSecureColumnByCoords};
+use stwo::prover::backend::simd::column::SecureColumn;
 use stwo::prover::backend::simd::m31::LOG_N_LANES;
 use stwo::prover::backend::simd::prefix_sum::inclusive_prefix_sum;
 use stwo::prover::backend::simd::qm31::PackedSecureField;
@@ -194,7 +194,9 @@ impl<O: MleCoeffColumnOracle> Component for MleEvalProverComponent<'_, '_, O> {
     }
 }
 
-impl<O: MleCoeffColumnOracle> ComponentProver<SimdBackend> for MleEvalProverComponent<'_, '_, O> {
+impl<O: MleCoeffColumnOracle + Sync> ComponentProver<SimdBackend>
+    for MleEvalProverComponent<'_, '_, O>
+{
     fn evaluate_constraint_quotients_on_domain(
         &self,
         trace: &Trace<'_, SimdBackend>,
@@ -236,12 +238,13 @@ impl<O: MleCoeffColumnOracle> ComponentProver<SimdBackend> for MleEvalProverComp
         // Accumulator.
         let [mut acc] = accumulator.columns([(eval_domain.log_size(), self.n_constraints())]);
         acc.random_coeff_powers.reverse();
-        let acc_col = unsafe { VeryPackedSecureColumnByCoords::transform_under_mut(acc.col) };
+        let chunks = acc.col.very_packed_chunks_mut(1);
 
         let _span = span!(Level::INFO, "Constraint pointwise eval").entered();
         let n_very_packed_rows =
             1 << (eval_domain.log_size() - LOG_N_LANES - LOG_N_VERY_PACKED_ELEMS);
-        for vec_row in 0..n_very_packed_rows {
+        assert_eq!(chunks.len(), n_very_packed_rows);
+        for (vec_row, mut chunk) in chunks.enumerate() {
             // Evaluate constrains at row.
             let mut eval = SimdDomainEvaluator::new(
                 &component_trace,
@@ -273,7 +276,8 @@ impl<O: MleCoeffColumnOracle> ComponentProver<SimdBackend> for MleEvalProverComp
                 denom_inv
                     [vec_row >> (trace_domain.log_size() - LOG_N_LANES - LOG_N_VERY_PACKED_ELEMS)],
             );
-            unsafe { acc_col.set_packed(vec_row, acc_col.packed_at(vec_row) + row_res * denom_inv) }
+            // SAFETY: the checked coordinate slices each contain one very-packed row.
+            unsafe { chunk.set_packed(0, chunk.packed_at(0) + row_res * denom_inv) }
         }
     }
 }

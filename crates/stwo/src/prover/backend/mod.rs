@@ -51,6 +51,15 @@ pub trait Column<T>: Clone + Debug + FromIterator<T> + Send + Sync {
     unsafe fn uninitialized(len: usize) -> Self;
     /// Returns a cpu vector of the column.
     fn to_cpu(&self) -> Vec<T>;
+    /// A column of `len` elements, written by `fill` through a slice.
+    fn from_fill(len: usize, fill: &dyn Fn(&mut [T])) -> Self
+    where
+        T: Copy + Default,
+    {
+        let mut values = vec![T::default(); len];
+        fill(&mut values);
+        values.into_iter().collect()
+    }
     /// Returns the length of the column.
     fn len(&self) -> usize;
     /// Returns true if the column is empty.
@@ -63,4 +72,21 @@ pub trait Column<T>: Clone + Debug + FromIterator<T> + Send + Sync {
     fn set(&mut self, index: usize, value: T);
     /// Splits the column into two halves.
     fn split_at_mid(self) -> (Self, Self);
+    /// Shortens the column to `len` elements while keeping its allocation, and returns whether
+    /// it did; a backend that does not support it leaves the column as it was.
+    fn truncate(&mut self, _len: usize) -> bool {
+        false
+    }
+    /// Lengthens the column within its existing allocation, initializing new elements to zero.
+    /// Returns false without changing the column if the backend cannot grow it.
+    fn grow(&mut self, _len: usize) -> bool {
+        false
+    }
+    /// Lets the pages behind the column's spare capacity (past its length) stop being resident
+    /// while keeping the allocation, so that a shortened column can still grow back into it; a
+    /// backend that does not support it does nothing.
+    fn release_spare(&mut self) {}
+    /// May discard physical pages containing only initialized literal-zero storage, preserving
+    /// every logical value. Backends without proven private anonymous backing do nothing.
+    fn release_zeroed_pages(&mut self) {}
 }

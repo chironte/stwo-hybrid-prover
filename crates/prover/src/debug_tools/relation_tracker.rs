@@ -42,7 +42,17 @@ where
         interaction_tree
             .iter()
             .map(|poly| {
-                let coeffs = reduce_degree(poly.evals.clone().interpolate());
+                // A striped commitment can retain coefficients or only stripe 0.
+                // Debug consumers must reconstruct its polynomial, not interpret the
+                // partial buffer as the full evaluation domain.
+                let coeffs = if let Some(coeffs) = &poly.coeffs {
+                    coeffs.clone()
+                } else if poly.is_sourced() || poly.evals.values.len() < poly.evals.domain.size() {
+                    poly.regrown_coefficients()
+                } else {
+                    poly.evals.clone().interpolate()
+                };
+                let coeffs = reduce_degree(coeffs);
                 coeffs
                     .evaluate(CanonicCoset::new(coeffs.log_size()).circle_domain())
                     .values

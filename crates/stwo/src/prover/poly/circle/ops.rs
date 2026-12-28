@@ -39,12 +39,41 @@ pub trait PolyOps: ColumnOps<BaseField> + ColumnOps<SecureField> + Sized {
         iter.map(|eval| eval.interpolate_with_twiddles(twiddles)).collect()
     }
 
+    /// [`Self::interpolate`] with the buffers of `pool` where the backend supports it: the
+    /// coefficients may be written to a buffer of the pool, and the evaluation buffer given back.
+    fn interpolate_pooled(
+        eval: CircleEvaluation<Self, BaseField, BitReversedOrder>,
+        itwiddles: &TwiddleTree<Self>,
+        _pool: &BaseColumnPool<Self>,
+    ) -> CircleCoefficients<Self> {
+        Self::interpolate(eval, itwiddles)
+    }
+
+    /// [`Self::interpolate_columns`] through [`Self::interpolate_pooled`].
+    fn interpolate_columns_pooled(
+        columns: Vec<CircleEvaluation<Self, BaseField, BitReversedOrder>>,
+        twiddles: &TwiddleTree<Self>,
+        pool: &BaseColumnPool<Self>,
+    ) -> Vec<CircleCoefficients<Self>> {
+        #[cfg(feature = "parallel")]
+        let iter = columns.into_par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let iter = columns.into_iter();
+
+        iter.map(|eval| Self::interpolate_pooled(eval, twiddles, pool)).collect()
+    }
+
     /// Evaluates the polynomial at a single point.
     /// Used by the [`CircleCoefficients::eval_at_point()`] function.
     fn eval_at_point(
         poly: &CircleCoefficients<Self>,
         point: CirclePoint<SecureField>,
     ) -> SecureField;
+
+    /// Log size of the barycentric weights for a domain of `log_size` with `log_blowup`.
+    fn barycentric_log_size(log_size: u32, _log_blowup: u32) -> u32 {
+        log_size
+    }
 
     /// Computes the weights for Barycentric Lagrange interpolation for point `p` on `coset`,
     /// writing them into the provided buffer instead of allocating a new one. The buffer's columns
@@ -77,6 +106,35 @@ pub trait PolyOps: ColumnOps<BaseField> + ColumnOps<SecureField> + Sized {
         weights: &SecureColumnByCoords<Self>,
     ) -> SecureField;
 
+    /// Evaluates columns on the same canonic domain at `p`, sharing interpolation work.
+    /// Each polynomial has coefficient log size at most `coset.log_size() - log_blowup`.
+    /// Backends may interpolate from a sufficient bit-reversed prefix of the domain; the
+    /// default implementation retains the backend's existing weight-size contract.
+    /// Evaluates every column of `evals`, all on the domain `weights` were computed for (see
+    /// [`CircleEvaluation::barycentric_weights_into`]), at that point. A backend may read each
+    /// weight once for all the columns.
+    fn barycentric_eval_group(
+        evals: &[&CircleEvaluation<Self, BaseField, BitReversedOrder>],
+        weights: &SecureColumnByCoords<Self>,
+    ) -> Vec<SecureField> {
+        evals.iter().map(|eval| Self::barycentric_eval_at_point(eval, weights)).collect()
+    }
+
+    fn subdomain_eval_group(
+        coset: CanonicCoset,
+        log_blowup: u32,
+        p: CirclePoint<SecureField>,
+        evals: &[&CircleEvaluation<Self, BaseField, BitReversedOrder>],
+    ) -> Vec<SecureField> {
+        if evals.is_empty() {
+            return Vec::new();
+        }
+        let log_size = Self::barycentric_log_size(coset.log_size(), log_blowup);
+        let buffer = SecureColumnByCoords::<Self>::zeros(1 << log_size);
+        let weights = Self::barycentric_weights_into(coset, p, buffer);
+        evals.iter().map(|eval| Self::barycentric_eval_at_point(eval, &weights)).collect()
+    }
+
     /// Evaluates a polynomial, represented by it's evaluations, at a point using folding.
     /// Used by the [`CircleEvaluation::eval_at_point_by_folding()`] function.
     fn eval_at_point_by_folding(
@@ -97,6 +155,64 @@ pub trait PolyOps: ColumnOps<BaseField> + ColumnOps<SecureField> + Sized {
         twiddles: &TwiddleTree<Self>,
     ) -> CircleEvaluation<Self, BaseField, BitReversedOrder>;
 
+    /// Whether [`Self::evaluate_stripe_into`] and [`Self::copy_block`] are implemented, so that
+    /// a commitment tree can be extended and hashed one subdomain stripe at a time.
+    const STRIPES: bool = false;
+
+    /// Evaluates a column of `log_size` at the rows `targets[t].1` (sorted) of stripes
+    /// `targets[t].0` of `domain`, from `prefix`, whose first `2^log_size` values are its stripe 0
+    /// (the evaluation on the first subdomain), without its coefficients. `None` where the
+    /// backend does not support it (the caller then regrows the coefficients).
+    fn evaluate_from_prefix(
+        _prefix: &Col<Self, BaseField>,
+        _log_size: u32,
+        _domain: CircleDomain,
+        _targets: &[(usize, Vec<usize>)],
+        _scratch: &mut Col<Self, BaseField>,
+    ) -> Option<Vec<Vec<BaseField>>> {
+        None
+    }
+
+    /// Writes the `stripe`-th contiguous block of [`Self::evaluate`]'s output on `domain`, of
+    /// the size of `poly`, into `dst`: the evaluation on the `stripe`-th subdomain, which the
+    /// extension computes as an independent FFT.
+    fn evaluate_stripe_into(
+        _poly: &CircleCoefficients<Self>,
+        _domain: CircleDomain,
+        _twiddles: &TwiddleTree<Self>,
+        _stripe: usize,
+        _dst: &mut Col<Self, BaseField>,
+    ) {
+        unimplemented!("striped extension is not supported by this backend")
+    }
+
+    /// Writes block `block` of [`Self::evaluate`]'s output on `domain`, of `2^log_block` rows
+    /// (at most the size of `poly`), into `dst`: the evaluation on that subdomain.
+    fn evaluate_block_into(
+        _poly: &CircleCoefficients<Self>,
+        _domain: CircleDomain,
+        _twiddles: &TwiddleTree<Self>,
+        _log_block: u32,
+        _block: usize,
+        _dst: &mut Col<Self, BaseField>,
+    ) {
+        unimplemented!("block extension is not supported by this backend")
+    }
+
+    /// Copies `src[src_start..src_start + len]` into `dst[dst_start..dst_start + len]`.
+    fn copy_block(
+        src: &Col<Self, BaseField>,
+        src_start: usize,
+        dst: &mut Col<Self, BaseField>,
+        dst_start: usize,
+        len: usize,
+    ) {
+        use crate::prover::backend::Column;
+        for i in 0..len {
+            dst.set(dst_start + i, src.at(src_start + i));
+        }
+    }
+
     /// Evaluates the polynomial at all points in the domain, writing results into the provided
     /// buffer instead of allocating a new one. The buffer must have size `domain.size()`.
     fn evaluate_into(
@@ -116,14 +232,19 @@ pub trait PolyOps: ColumnOps<BaseField> + ColumnOps<SecureField> + Sized {
     where
         Self: crate::prover::backend::Backend,
     {
-        // Pre-take all buffers from the pool before the parallel section.
-        let buffers: Vec<_> = polynomials
+        // Pre-take all buffers from the pool before the parallel section: first the buffers of
+        // the exact size, so that a column does not take, and shorten, a larger idle buffer that
+        // a later column of that size could have used as it is.
+        let mut buffers: Vec<_> = polynomials
             .iter()
-            .map(|poly_coeffs| {
-                let log_eval_size = poly_coeffs.log_size() + log_blowup_factor;
-                pool.take_or_alloc(log_eval_size)
-            })
+            .map(|poly_coeffs| pool.try_take(poly_coeffs.log_size() + log_blowup_factor))
             .collect();
+        for (poly_coeffs, buffer) in polynomials.iter().zip(buffers.iter_mut()) {
+            if buffer.is_none() {
+                *buffer = Some(pool.take_or_alloc(poly_coeffs.log_size() + log_blowup_factor));
+            }
+        }
+        let buffers: Vec<_> = buffers.into_iter().map(Option::unwrap).collect();
 
         #[cfg(feature = "parallel")]
         let iter = polynomials.into_par_iter().zip(buffers.into_par_iter());
@@ -141,6 +262,12 @@ pub trait PolyOps: ColumnOps<BaseField> + ColumnOps<SecureField> + Sized {
 
     /// Precomputes twiddles for a given coset.
     fn precompute_twiddles(coset: Coset) -> TwiddleTree<Self>;
+
+    /// The twiddles of `coset`, which a backend may keep and share between calls (striped trees
+    /// regrow many columns on the same few subdomains).
+    fn subdomain_twiddles(coset: Coset) -> std::sync::Arc<TwiddleTree<Self>> {
+        std::sync::Arc::new(Self::precompute_twiddles(coset))
+    }
 
     /// Given a polynomial `p`, it outputs two polynomials `p_left`, `p_right` of half the degree,
     /// which satisfy the identity

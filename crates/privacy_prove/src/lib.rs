@@ -7,7 +7,7 @@ use std::error::Error;
 use std::fs::read_to_string;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use cairo_program_runner_lib::types::{
@@ -22,7 +22,7 @@ use circuit_cairo_verifier::verify::{
 use circuit_common::finalize::pad_context;
 use circuit_common::preprocessed::PreprocessedCircuit;
 use circuit_prover::prover::{
-    prepare_circuit_proof_for_circuit_verifier, prove_circuit_with_precompute,
+    prepare_circuit_proof_for_circuit_verifier, prove_circuit_with_precompute_owned,
 };
 use circuit_serialize::serialize::CircuitSerialize;
 use circuit_verifier::verify::CircuitConfig;
@@ -68,14 +68,17 @@ use crate::consts::{
     CAIRO_PROVER_PARAMS, CAIRO_RUN_CONFIG, CIRCUIT_STORE_POLYNOMIALS_COEFFICIENTS,
 };
 
+/// Lazily initialized, process-owned preprocessing. Ordinary RAII releases it on drop.
+pub type LazyPrecompute<T> = LazyLock<T, Box<dyn FnOnce() -> T + Send + Sync>>;
+
 pub struct RecursiveProverPrecomputes {
-    pub base_column_pool: BaseColumnPool<SimdBackend>,
-    pub twiddles: TwiddleTree<SimdBackend>,
+    pub base_column_pool: Arc<BaseColumnPool<SimdBackend>>,
+    pub twiddles: Arc<TwiddleTree<SimdBackend>>,
     pub cairo_preprocessed_trace: Arc<PreProcessedTrace>,
-    pub cairo_preprocessed_tree: CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>,
-    pub cairo_verifier_config: CairoVerifierConfig,
-    pub circuit_preprocessed_tree: CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>,
-    pub preprocessed_circuit: PreprocessedCircuit,
+    pub cairo_verifier_config: Arc<CairoVerifierConfig>,
+    pub circuit_preprocessed_tree:
+        LazyPrecompute<CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>>,
+    pub preprocessed_circuit: Arc<LazyPrecompute<PreprocessedCircuit>>,
     pub circuit_config: CircuitConfig,
     pub proof_config: ProofConfig,
 }
@@ -105,14 +108,13 @@ pub fn prepare_recursive_prover_precomputes()
 -> Result<Arc<RecursiveProverPrecomputes>, Box<dyn Error>> {
     let _span = span!(Level::INFO, "prepare_privacy_recursiveprover_precomputes").entered();
 
-    let cairo_verifier_config = get_cairo_verifier_config()?;
-    let preprocessed_circuit = get_cairo_preprocessed_circuit(&cairo_verifier_config);
+    let cairo_verifier_config = Arc::new(get_cairo_verifier_config()?);
     let circuit_config =
         get_recursive_circuit_config(&PRIVACY_RECURSION_CIRCUIT_PREPROCESSED_ROOT)?;
     let proof_config = get_proof_config(&PRIVACY_RECURSION_CIRCUIT_PREPROCESSED_ROOT)?;
 
     info!("Prepare the twiddles");
-    let base_column_pool = BaseColumnPool::<SimdBackend>::new();
+    let base_column_pool = Arc::new(BaseColumnPool::<SimdBackend>::new());
     let LiftingSizePolicy::Fixed(cairo_lifting_log_size) = CAIRO_PROVER_PARAMS.lifting_size_policy
     else {
         panic!("Only LiftingSizePolicy::Fixed is supported with a precomputed preprocessed tree");
@@ -121,45 +123,39 @@ pub fn prepare_recursive_prover_precomputes()
 
     // Precompute twiddles.
     let max_domain_size = max(cairo_lifting_log_size, circuit_lifting_log_size);
-    let twiddles = SimdBackend::precompute_twiddles(
+    let twiddles = Arc::new(SimdBackend::precompute_twiddles(
         CanonicCoset::new(max_domain_size).circle_domain().half_coset,
-    );
+    ));
 
     info!("Prepare the cairo prover preprocessed trace and tree");
     let cairo_preprocessed_trace =
         Arc::new(CAIRO_PROVER_PARAMS.preprocessed_trace.to_preprocessed_trace());
     // Warm the Pedersen points table before gen_trace reads it.
     warm_pedersen_pp_trace(CAIRO_PROVER_PARAMS.preprocessed_trace);
-    let cairo_preprocessed_trace_polys =
-        SimdBackend::interpolate_columns(gen_trace(cairo_preprocessed_trace.clone()), &twiddles);
-    let cairo_preprocessed_tree = CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
-        cairo_preprocessed_trace_polys,
-        CAIRO_PCS_CONFIG.fri_params.log_blowup_factor,
-        &twiddles,
-        CAIRO_PROVER_PARAMS.store_polynomials_coefficients,
-        cairo_lifting_log_size,
-        &base_column_pool,
-    );
-
-    info!("Prepare the circuit prover preprocessed trace and tree");
-    let circuit_preprocessed_trace =
-        preprocessed_circuit.preprocessed_trace.get_trace::<SimdBackend>();
-    let circuit_preprocessed_trace_polys =
-        SimdBackend::interpolate_columns(circuit_preprocessed_trace, &twiddles);
-    let circuit_preprocessed_tree = CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
-        circuit_preprocessed_trace_polys,
-        CIRCUIT_FRI_CONFIG.params.log_blowup_factor,
-        &twiddles,
-        CIRCUIT_STORE_POLYNOMIALS_COEFFICIENTS,
-        circuit_config.config.preprocessed_lifting_log_size,
-        &base_column_pool,
-    );
+    // The circuit preprocessing is not needed until the Cairo proof has been released.
+    let config = cairo_verifier_config.clone();
+    let preprocessed_circuit: Arc<LazyPrecompute<PreprocessedCircuit>> =
+        Arc::new(LazyLock::new(Box::new(move || get_cairo_preprocessed_circuit(&config))));
+    let circuit = preprocessed_circuit.clone();
+    let tree_twiddles = twiddles.clone();
+    let tree_pool = base_column_pool.clone();
+    let circuit_preprocessed_tree: LazyPrecompute<_> = LazyLock::new(Box::new(move || {
+        let trace = circuit.preprocessed_trace.get_trace::<SimdBackend>();
+        let polys = SimdBackend::interpolate_columns(trace, &tree_twiddles);
+        CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
+            polys,
+            CIRCUIT_FRI_CONFIG.params.log_blowup_factor,
+            &tree_twiddles,
+            CIRCUIT_STORE_POLYNOMIALS_COEFFICIENTS,
+            circuit_config.config.preprocessed_lifting_log_size,
+            &tree_pool,
+        )
+    }));
 
     Ok(Arc::new(RecursiveProverPrecomputes {
         base_column_pool,
         twiddles,
         cairo_preprocessed_trace,
-        cairo_preprocessed_tree,
         cairo_verifier_config,
         circuit_preprocessed_tree,
         preprocessed_circuit,
@@ -206,16 +202,33 @@ pub fn privacy_recursive_prove(
     let (prover_input, output_preimage) = run_privacy_bootloader(pie)?;
 
     info!("Generate the cairo proof");
+    // Own this tree per proof so its evaluations can be reused by the circuit leg.
+    let cairo_polys = SimdBackend::interpolate_columns(
+        gen_trace(precomputes.cairo_preprocessed_trace.clone()),
+        &precomputes.twiddles,
+    );
+    let LiftingSizePolicy::Fixed(lifting) = CAIRO_PROVER_PARAMS.lifting_size_policy else {
+        unreachable!("privacy proving uses fixed lifting");
+    };
+    let cairo_tree = CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
+        cairo_polys,
+        CAIRO_PCS_CONFIG.fri_params.log_blowup_factor,
+        &precomputes.twiddles,
+        CAIRO_PROVER_PARAMS.store_polynomials_coefficients,
+        lifting,
+        &precomputes.base_column_pool,
+    );
     let cairo_proof = prove_cairo_with_precompute(
         &precomputes.base_column_pool,
         &precomputes.twiddles,
         precomputes.cairo_preprocessed_trace.clone(),
-        MaybeOwned::Borrowed(&precomputes.cairo_preprocessed_tree),
+        MaybeOwned::Owned(cairo_tree),
         prover_input,
         CAIRO_PROVER_PARAMS,
     )?;
     info!("Prepare the cairo proof for the cairo-circuit verifier");
     let (proof, serialized_aux_data) = prepare_cairo_proof_for_circuit_verifier(&cairo_proof);
+    drop(cairo_proof);
 
     info!("Build the cairo-circuit verifier context");
     let output_hash = compute_privacy_bootloader_output_hash(&output_preimage);
@@ -229,10 +242,10 @@ pub fn privacy_recursive_prove(
         return Err("Circuit is not valid".into());
     };
     pad_context(&mut context);
-    let context_values = context.values();
+    let context_values = context.into_values();
 
     info!("Prove the cairo-circuit verifier");
-    let circuit_proof = prove_circuit_with_precompute(
+    let circuit_proof = prove_circuit_with_precompute_owned(
         &precomputes.base_column_pool,
         &precomputes.twiddles,
         &precomputes.preprocessed_circuit,

@@ -1,5 +1,5 @@
+use std::array;
 use std::iter::zip;
-use std::{array, mem};
 
 use bytemuck::allocation::cast_vec;
 use bytemuck::{Zeroable, cast_slice, cast_slice_mut};
@@ -16,10 +16,86 @@ use super::very_packed_m31::{
     N_VERY_PACKED_ELEMS, VeryPackedBaseField, VeryPackedQM31, VeryPackedSecureField,
 };
 use crate::core::fields::cm31::CM31;
-use crate::core::fields::m31::BaseField;
+use crate::core::fields::m31::{BaseField, P};
 use crate::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
 use crate::prover::backend::{Column, CpuBackend};
 use crate::prover::secure_column::SecureColumnByCoords;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    fn madvise(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        advice: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+    /// glibc: hands the free pages of every malloc arena back to the kernel; thread-safe.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    safe fn malloc_trim(pad: usize) -> core::ffi::c_int;
+}
+
+/// Hands the memory that the system allocator holds free back to the kernel. Blocks below the
+/// large-block cache's 1 MiB live in glibc's per-thread arenas, where a phase's freed temporaries
+/// stay resident as holes under every later phase: about 0.4 GB after a Cairo proof. One call at
+/// the end of a leg, not per free, so the next leg pays a few page faults, not system calls on
+/// every allocation. A no-op off glibc.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    malloc_trim(0);
+}
+
+/// Advises the kernel about a large buffer: `MADV_HUGEPAGE` on the whole pages it covers, so that
+/// transparent huge pages back it where the kernel allows them, and with `populate` also
+/// `MADV_POPULATE_WRITE`, which maps all of its pages in one call instead of one fault per page.
+/// Hints only: a no-op off Linux, for buffers below 2 MiB, and when the kernel declines.
+pub(crate) fn advise_pages<T>(data: &[T], populate: bool) {
+    const MADV_HUGEPAGE: core::ffi::c_int = 14;
+    const MADV_POPULATE_WRITE: core::ffi::c_int = 23;
+    let (start, len) = whole_pages(data.as_ptr() as usize, std::mem::size_of_val(data));
+    advise_range(start, len, MADV_HUGEPAGE);
+    if populate {
+        advise_range(start, len, MADV_POPULATE_WRITE);
+    }
+}
+
+/// Tells the kernel that the spare capacity of a buffer (the part past its length, which holds
+/// nothing the program reads before writing it again) need not stay resident: `MADV_DONTNEED`
+/// on the whole pages it covers, which frees them now and maps zero pages back on the next
+/// touch. A hint with the same scope as [`advise_pages`].
+pub(crate) fn release_pages<T>(spare: &mut [std::mem::MaybeUninit<T>]) {
+    const MADV_DONTNEED: core::ffi::c_int = 4;
+    let (start, len) = whole_pages(spare.as_ptr() as usize, std::mem::size_of_val(spare));
+    advise_range(start, len, MADV_DONTNEED);
+}
+
+/// The whole 4 KiB pages inside `[addr, addr + bytes)`, or an empty range for a buffer below
+/// 2 MiB, which is not worth a system call.
+fn whole_pages(addr: usize, bytes: usize) -> (usize, usize) {
+    const PAGE: usize = 4096;
+    if bytes < 1 << 21 {
+        return (0, 0);
+    }
+    let start = (addr + PAGE - 1) & !(PAGE - 1);
+    let end = (addr + bytes) & !(PAGE - 1);
+    (start, end.saturating_sub(start))
+}
+
+/// `madvise` on a page-aligned range; a no-op off Linux, for an empty range, and when the kernel
+/// declines (the advice is a hint and the program is correct without it).
+fn advise_range(start: usize, len: usize, advice: core::ffi::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        if len > 0 {
+            unsafe {
+                madvise(start as *mut core::ffi::c_void, len, advice);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (start, len, advice);
+    }
+}
 
 /// An efficient structure for storing and operating on a arbitrary number of [`BaseField`] values.
 #[derive(Clone, Debug)]
@@ -30,6 +106,17 @@ pub struct BaseColumn {
 }
 
 impl BaseColumn {
+    /// Checks the public logical length against its physical SIMD storage.
+    pub(crate) fn assert_valid_storage(&self) {
+        assert_eq!(self.data.len(), self.length.div_ceil(N_LANES), "invalid SIMD column storage");
+    }
+
+    /// Groups adjacent SIMD words using a checked slice cast with the correct byte extent.
+    pub fn as_very_packed_slice(&self) -> &[VeryPackedBaseField] {
+        self.assert_valid_storage();
+        cast_slice(&self.data)
+    }
+
     /// Extracts a slice containing the entire vector of [`BaseField`]s.
     pub fn as_slice(&self) -> &[BaseField] {
         &cast_slice(&self.data)[..self.length]
@@ -40,13 +127,10 @@ impl BaseColumn {
         &mut cast_slice_mut(&mut self.data)[..self.length]
     }
 
-    pub fn into_cpu_vec(mut self) -> Vec<BaseField> {
-        let capacity = self.data.capacity() * N_LANES;
-        let length = self.length;
-        let ptr = self.data.as_mut_ptr() as *mut BaseField;
-        let res = unsafe { Vec::from_raw_parts(ptr, length, capacity) };
-        mem::forget(self);
-        res
+    pub fn into_cpu_vec(self) -> Vec<BaseField> {
+        // Packed SIMD allocations have stronger alignment than scalar allocations. A
+        // scalar Vec must not take ownership and later deallocate them with a new layout.
+        self.to_cpu()
     }
 
     pub fn from_cpu(values: &[BaseField]) -> Self {
@@ -74,32 +158,39 @@ impl BaseColumn {
     }
 }
 
-unsafe impl Send for BaseColumn {}
-unsafe impl Sync for BaseColumn {}
-
 impl Column<BaseField> for BaseColumn {
     fn zeros(length: usize) -> Self {
         let data = vec![PackedBaseField::zeroed(); length.div_ceil(N_LANES)];
+        advise_pages(&data, false);
         Self { data, length }
     }
 
-    #[allow(clippy::uninit_vec)]
     unsafe fn uninitialized(length: usize) -> Self {
-        let mut data = Vec::with_capacity(length.div_ceil(N_LANES));
-        data.set_len(length.div_ceil(N_LANES));
-        Self { data, length }
+        // Keep typed SIMD storage initialized, including packed padding. This also makes
+        // unwinding, borrowing its slices, and passing it to the memory pool valid.
+        Self::zeros(length)
     }
 
     fn to_cpu(&self) -> Vec<BaseField> {
         self.as_slice().to_vec()
     }
 
+    fn from_fill(len: usize, fill: &dyn Fn(&mut [BaseField])) -> Self {
+        let mut column = Self::zeros(len);
+        fill(column.as_mut_slice());
+        column
+    }
+
     fn len(&self) -> usize {
         self.length
     }
 
+    #[inline]
     fn at(&self, index: usize) -> BaseField {
-        self.data[index / N_LANES].to_array()[index % N_LANES]
+        // The scalar form of `self.data[..].to_array()[..]`: `to_array` reduces every lane to
+        // `[0, P)` as `min(x, x - P)`.
+        let x = self.data[index / N_LANES].into_simd()[index % N_LANES];
+        BaseField::from_u32_unchecked(x.min(x.wrapping_sub(P)))
     }
 
     fn set(&mut self, index: usize, value: BaseField) {
@@ -114,6 +205,35 @@ impl Column<BaseField> for BaseColumn {
             Self { data: self.data, length: self.length / 2 },
             Self { data: second, length: self.length - self.length / 2 },
         )
+    }
+
+    fn truncate(&mut self, len: usize) -> bool {
+        if len > self.length {
+            return false;
+        }
+        self.data.truncate(len.div_ceil(N_LANES));
+        self.length = len;
+        true
+    }
+
+    fn grow(&mut self, len: usize) -> bool {
+        let n_vecs = len.div_ceil(N_LANES);
+        if len < self.length || n_vecs > self.data.capacity() {
+            return false;
+        }
+        // A safe API must leave every newly exposed SIMD lane initialized. `resize` also
+        // handles regrowth after spare pages were released, without reading their old bytes.
+        let old_len = self.length;
+        let old_packed_end = self.data.len() * N_LANES;
+        self.data.resize(n_vecs, PackedBaseField::zeroed());
+        self.length = len;
+        // A truncate/grow pair may also expose lanes in the retained partial vector.
+        self.as_mut_slice()[old_len..len.min(old_packed_end)].fill(BaseField::zero());
+        true
+    }
+
+    fn release_spare(&mut self) {
+        release_pages(self.data.spare_capacity_mut());
     }
 }
 
@@ -144,9 +264,6 @@ pub struct CM31Column {
     pub data: Vec<PackedCM31>,
     pub length: usize,
 }
-
-unsafe impl Send for CM31Column {}
-unsafe impl Sync for CM31Column {}
 
 impl Column<CM31> for CM31Column {
     fn zeros(length: usize) -> Self {
@@ -264,9 +381,6 @@ impl SecureColumn {
         SecureColumnByCoords { columns: columns.map(|col| BaseColumn { data: col, length }) }
     }
 }
-
-unsafe impl Send for SecureColumn {}
-unsafe impl Sync for SecureColumn {}
 
 impl Column<SecureField> for SecureColumn {
     fn zeros(length: usize) -> Self {
@@ -422,6 +536,7 @@ impl VeryPackedSecureColumnByCoordsMutSlice<'_> {
     /// # Safety
     ///
     /// `vec_index` must be a valid index.
+    #[inline]
     pub unsafe fn packed_at(&self, vec_index: usize) -> VeryPackedSecureField {
         VeryPackedQM31::from_very_packed_m31s(std::array::from_fn(|i| {
             *self.0[i].0.get_unchecked(vec_index)
@@ -431,6 +546,7 @@ impl VeryPackedSecureColumnByCoordsMutSlice<'_> {
     /// # Safety
     ///
     /// `vec_index` must be a valid index.
+    #[inline]
     pub unsafe fn set_packed(&mut self, vec_index: usize, value: VeryPackedSecureField) {
         let [a, b, c, d] = value.into_very_packed_m31s();
         *self.0[0].0.get_unchecked_mut(vec_index) = a;
@@ -537,6 +653,60 @@ impl SecureColumnByCoords<SimdBackend> {
             })
     }
 
+    /// Groups initialized packed storage through checked slices, retaining the actual length.
+    pub fn very_packed_chunks_mut(
+        &mut self,
+        chunk_size: usize,
+    ) -> impl ExactSizeIterator<Item = VeryPackedSecureColumnByCoordsMutSlice<'_>> {
+        assert!(self.columns.iter().all(|c| c.len() == self.len()));
+        let [a, b, c, d] = &mut self.columns;
+        // Use a function so each returned slice keeps the lifetime of its own column.
+        fn grouped(column: &mut BaseColumn) -> &mut [VeryPackedBaseField] {
+            column.assert_valid_storage();
+            cast_slice_mut(&mut column.data)
+        }
+        izip!(
+            grouped(a).chunks_mut(chunk_size),
+            grouped(b).chunks_mut(chunk_size),
+            grouped(c).chunks_mut(chunk_size),
+            grouped(d).chunks_mut(chunk_size)
+        )
+        .map(|(a, b, c, d)| {
+            VeryPackedSecureColumnByCoordsMutSlice([
+                VeryPackedBaseColumnMutSlice(a),
+                VeryPackedBaseColumnMutSlice(b),
+                VeryPackedBaseColumnMutSlice(c),
+                VeryPackedBaseColumnMutSlice(d),
+            ])
+        })
+    }
+
+    #[cfg(feature = "parallel")]
+    pub fn par_very_packed_chunks_mut(
+        &mut self,
+        chunk_size: usize,
+    ) -> impl IndexedParallelIterator<Item = VeryPackedSecureColumnByCoordsMutSlice<'_>> {
+        assert!(self.columns.iter().all(|c| c.len() == self.len()));
+        let [a, b, c, d] = &mut self.columns;
+        fn grouped(column: &mut BaseColumn) -> &mut [VeryPackedBaseField] {
+            column.assert_valid_storage();
+            cast_slice_mut(&mut column.data)
+        }
+        grouped(a)
+            .par_chunks_mut(chunk_size)
+            .zip(grouped(b).par_chunks_mut(chunk_size))
+            .zip(grouped(c).par_chunks_mut(chunk_size))
+            .zip(grouped(d).par_chunks_mut(chunk_size))
+            .map(|(((a, b), c), d)| {
+                VeryPackedSecureColumnByCoordsMutSlice([
+                    VeryPackedBaseColumnMutSlice(a),
+                    VeryPackedBaseColumnMutSlice(b),
+                    VeryPackedBaseColumnMutSlice(c),
+                    VeryPackedBaseColumnMutSlice(d),
+                ])
+            })
+    }
+
     pub fn from_cpu(cpu: SecureColumnByCoords<CpuBackend>) -> Self {
         Self { columns: cpu.columns.map(|col| BaseColumn::from_cpu(&col)) }
     }
@@ -558,14 +728,6 @@ pub struct VeryPackedBaseColumn {
 }
 
 impl VeryPackedBaseColumn {
-    /// Transforms a `&BaseColumn` to a `&VeryPackedBaseColumn`.
-    /// # Safety
-    ///
-    /// The resulting pointer does not update the underlying `data`'s length.
-    pub const unsafe fn transform_under_ref(value: &BaseColumn) -> &Self {
-        &*(std::ptr::addr_of!(*value) as *const VeryPackedBaseColumn)
-    }
-
     pub fn chunks_mut(
         &mut self,
         chunk_size: usize,
@@ -708,16 +870,6 @@ impl VeryPackedSecureColumnByCoords {
         )
         .map(|(a, b, c, d)| SecureField::from_m31_array([a, b, c, d]))
         .collect()
-    }
-
-    /// Transforms a `&mut SecureColumnByCoords<SimdBackend>` to a
-    /// `&mut VeryPackedSecureColumnByCoords`.
-    ///
-    /// # Safety
-    ///
-    /// The resulting pointer does not update the underlying columns' `data`'s lengths.
-    pub unsafe fn transform_under_mut(value: &mut SecureColumnByCoords<SimdBackend>) -> &mut Self {
-        &mut *(std::ptr::addr_of!(*value) as *mut VeryPackedSecureColumnByCoords)
     }
 
     pub fn chunks_mut(
@@ -875,5 +1027,69 @@ mod tests {
         assert_eq!(rhs.data.len(), PACKED_LENGTH / 2);
         assert_eq!(lhs.to_cpu(), values[..values.len() / 2]);
         assert_eq!(rhs.to_cpu(), values[values.len() / 2..]);
+    }
+}
+
+#[cfg(test)]
+mod safety_review_tests {
+    use super::*;
+
+    #[test]
+    fn safe_grow_initializes_new_packed_values() {
+        let mut column = BaseColumn::from_cpu(&vec![BaseField::from(7); 64]);
+        assert!(column.truncate(16));
+        assert!(column.grow(64));
+        assert_eq!(column.to_cpu()[..16], [BaseField::from(7); 16]);
+        assert_eq!(column.to_cpu()[16..], [BaseField::zero(); 48]);
+        assert!(!column.grow(128));
+        assert_eq!(column.len(), 64);
+        let mut fresh = BaseColumn::zeros(16);
+        fresh.data.reserve_exact(1);
+        assert!(fresh.grow(32));
+        assert_eq!(fresh.to_cpu(), vec![BaseField::zero(); 32]);
+        let mut partial = BaseColumn::from_cpu(&vec![BaseField::from(7); 64]);
+        assert!(partial.truncate(17));
+        assert!(partial.grow(31));
+        assert_eq!(partial.to_cpu()[17..], [BaseField::zero(); 14]);
+    }
+
+    #[test]
+    fn scalar_conversion_preserves_values_and_allocation_layout() {
+        for length in [0, 1, 16, 17, 128] {
+            let expected: Vec<_> = (0..length).map(BaseField::from).collect();
+            assert_eq!(BaseColumn::from_cpu(&expected).into_cpu_vec(), expected);
+        }
+    }
+
+    #[test]
+    fn very_packed_slices_have_actual_lengths() {
+        let mut column = SecureColumnByCoords::<SimdBackend>::zeros(128);
+        let chunks = column.very_packed_chunks_mut(1).collect::<Vec<_>>();
+        assert_eq!(chunks.len(), 4);
+        assert!(
+            chunks.iter().all(|chunk| chunk.0.iter().all(|coordinate| coordinate.0.len() == 1))
+        );
+        drop(chunks);
+        for (i, mut chunk) in column.very_packed_chunks_mut(1).enumerate() {
+            // SAFETY: each checked coordinate slice contains exactly one element.
+            unsafe { chunk.set_packed(0, VeryPackedQM31::broadcast(SecureField::from(i + 1))) };
+        }
+        for i in 0..128 {
+            assert_eq!(column.at(i), SecureField::from(i / 32 + 1));
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_very_packed_slices_have_actual_lengths() {
+        let mut column = SecureColumnByCoords::<SimdBackend>::zeros(128);
+        assert_eq!(column.par_very_packed_chunks_mut(1).count(), 4);
+        column.par_very_packed_chunks_mut(1).enumerate().for_each(|(i, mut chunk)| {
+            // SAFETY: coordinate slices each contain one element, disjoint across tasks.
+            unsafe { chunk.set_packed(0, VeryPackedQM31::broadcast(SecureField::from(i + 1))) };
+        });
+        for i in 0..128 {
+            assert_eq!(column.at(i), SecureField::from(i / 32 + 1));
+        }
     }
 }

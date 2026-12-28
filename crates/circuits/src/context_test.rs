@@ -97,3 +97,18 @@ fn test_zero_and_one() {
     assert_eq!(context.zero().idx, zero.idx);
     assert_eq!(context.one().idx, one.idx);
 }
+
+#[test]
+fn consuming_context_keeps_each_proofs_values_isolated() {
+    let mut first = TraceContext::default();
+    let a = first.constant(qm31_from_u32s(17, 0, 0, 0));
+    let first = first.finalize(false);
+    let expected = first.values().clone();
+    let values = first.into_values();
+    let mut second = TraceContext::default();
+    second.constant(qm31_from_u32s(23, 0, 0, 0));
+    let second = second.finalize(false).into_values();
+    assert_eq!(values, expected);
+    assert_eq!(values[a.idx], qm31_from_u32s(17, 0, 0, 0));
+    assert_ne!(values, second);
+}

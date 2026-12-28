@@ -320,6 +320,11 @@ impl<Value: IValue> FinalizedContext<Value> {
         self.context.values()
     }
 
+    /// Consume this proof's context, retaining only its padded witness values.
+    pub fn into_values(self) -> Vec<Value> {
+        self.context.values
+    }
+
     pub fn check_vars_used(&self) {
         self.context.check_vars_used();
     }

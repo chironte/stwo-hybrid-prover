@@ -111,6 +111,55 @@ where
     SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
     <MC::H as MerkleHasherLifted>::Hash: Into<Blake2sHash>,
 {
+    prove_circuit_with_precompute_inner::<MC>(
+        base_column_pool,
+        twiddles,
+        preprocessed_circuit,
+        preprocessed_tree,
+        std::borrow::Cow::Borrowed(values),
+        pcs_config,
+        true,
+    )
+}
+
+pub fn prove_circuit_with_precompute_owned<'a, MC>(
+    base_column_pool: &BaseColumnPool<SimdBackend>,
+    twiddles: &TwiddleTree<SimdBackend>,
+    preprocessed_circuit: &PreprocessedCircuit,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<SimdBackend, MC>>,
+    values: Vec<QM31>,
+    pcs_config: PcsConfig,
+) -> Result<CircuitProof<MC::H>, ProvingError>
+where
+    MC: MerkleChannel,
+    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    <MC::H as MerkleHasherLifted>::Hash: Into<Blake2sHash>,
+{
+    prove_circuit_with_precompute_inner::<MC>(
+        base_column_pool,
+        twiddles,
+        preprocessed_circuit,
+        preprocessed_tree,
+        std::borrow::Cow::Owned(values),
+        pcs_config,
+        false,
+    )
+}
+
+fn prove_circuit_with_precompute_inner<'a, MC>(
+    base_column_pool: &BaseColumnPool<SimdBackend>,
+    twiddles: &TwiddleTree<SimdBackend>,
+    preprocessed_circuit: &PreprocessedCircuit,
+    preprocessed_tree: MaybeOwned<'a, CommitmentTreeProver<SimdBackend, MC>>,
+    values: std::borrow::Cow<'_, [QM31]>,
+    pcs_config: PcsConfig,
+    store_coefficients: bool,
+) -> Result<CircuitProof<MC::H>, ProvingError>
+where
+    MC: MerkleChannel,
+    SimdBackend: stwo::prover::backend::BackendForChannel<MC>,
+    <MC::H as MerkleHasherLifted>::Hash: Into<Blake2sHash>,
+{
     let PreprocessedCircuit { preprocessed_trace, first_permutation_row, n_outputs } =
         preprocessed_circuit;
     let trace_generator = TraceGenerator {
@@ -132,7 +181,9 @@ where
         base_column_pool,
     );
 
-    commitment_scheme.set_store_polynomials_coefficients();
+    if store_coefficients {
+        commitment_scheme.set_store_polynomials_coefficients();
+    }
 
     // Grab the preprocessed root for the circuit hash before it is consumed by `commit_tree` below.
     let preprocessed_root: Blake2sHash = preprocessed_tree.commitment.root().into();
@@ -143,13 +194,15 @@ where
     // Base trace.
     let mut tree_builder = commitment_scheme.tree_builder();
     let (claim, component_log_sizes, interaction_generator) = write_trace(
-        values,
+        &values,
         preprocessed_trace.clone(),
         *n_outputs,
         &mut tree_builder,
         &trace_generator,
         twiddles,
     );
+
+    drop(values);
 
     let circuit_hash = compute_circuit_hash(
         &component_log_sizes,

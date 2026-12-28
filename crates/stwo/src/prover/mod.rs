@@ -11,7 +11,9 @@ use crate::core::verifier::PREPROCESSED_TRACE_IDX;
 use crate::prover::backend::BackendForChannel;
 
 mod air;
-pub use air::component_prover::{ComponentProver, ComponentProvers, Poly, Trace};
+pub use air::component_prover::{
+    ComponentProver, ComponentProvers, Poly, SharedTraceSource, Trace, TraceSource,
+};
 pub use air::{AccumulationOps, ColumnAccumulator, DomainEvaluationAccumulator, EvaluationMode};
 pub mod pcs;
 pub use pcs::quotient_ops::QuotientOps;
@@ -45,6 +47,7 @@ pub fn prove_ex<B: BackendForChannel<MC>, MC: MerkleChannel>(
     let n_preprocessed_columns = commitment_scheme.trees[PREPROCESSED_TRACE_IDX].polynomials.len();
     let component_provers =
         ComponentProvers { components: components.to_vec(), n_preprocessed_columns };
+    commitment_scheme.striped_to_coefficients();
     let trace = commitment_scheme.trace();
 
     // Evaluate and commit on composition polynomial.
@@ -71,6 +74,9 @@ pub fn prove_ex<B: BackendForChannel<MC>, MC: MerkleChannel>(
     tree_builder.extend_polys(right_comp_poly_half.into_coordinate_polys());
     tree_builder.commit(channel);
     span.exit();
+    // Composition's freed block temporaries stay in glibc's arenas under the samples and the
+    // quotients unless they are handed back.
+    crate::prover::backend::simd::column::trim_heap();
 
     // Proof of work before drawing the OODS point. Raises the cost of re-rolling the OODS
     // (DEEP) challenge in search of a favorable point.
@@ -115,6 +121,7 @@ pub fn prove_ex<B: BackendForChannel<MC>, MC: MerkleChannel>(
     // Prove the trace and composition OODS values, and retrieve them.
     let commitment_scheme_proof =
         commitment_scheme.prove_values(sample_points, channel, oods_proof_of_work);
+    crate::prover::backend::simd::circle::clear_stripe_caches();
     let proof = StarkProof(commitment_scheme_proof.proof);
     info!(proof_size_estimate = proof.size_estimate());
 
