@@ -49,21 +49,76 @@ pub(super) fn validate_twiddles(twiddles: &[&[u32]], log_size: usize) {
 /// Behavior is undefined if `values` does not have the same alignment as [`u32x16`].
 pub unsafe fn transpose_vecs(values: *mut u32, log_n_vecs: usize) {
     let half = log_n_vecs / 2;
-
+    let n_half = 1 << half;
+    let high_shift = log_n_vecs - half;
+    let mid_bits = 1 << (log_n_vecs & 1);
     let values = UnsafeMut(values);
-    parallel_iter!(0..1 << half).for_each(|a| {
-        let values = values.get();
-        for b in 0..1 << (log_n_vecs & 1) {
-            for c in 0..1 << half {
-                let i = (a << (log_n_vecs - half)) | (b << half) | c;
-                let j = (c << (log_n_vecs - half)) | (b << half) | a;
-                if i >= j {
-                    continue;
+
+    if half < 4 {
+        parallel_iter!(0..n_half).for_each(|a| {
+            let values = values.get();
+            for b in 0..mid_bits {
+                for c in 0..n_half {
+                    let i = (a << high_shift) | (b << half) | c;
+                    let j = (c << high_shift) | (b << half) | a;
+                    if i >= j {
+                        continue;
+                    }
+                    let val0 = load(values.add(i << 4).cast_const());
+                    let val1 = load(values.add(j << 4).cast_const());
+                    store(values.add(i << 4), val1);
+                    store(values.add(j << 4), val0);
                 }
-                let val0 = load(values.add(i << 4).cast_const());
-                let val1 = load(values.add(j << 4).cast_const());
-                store(values.add(i << 4), val1);
-                store(values.add(j << 4), val0);
+            }
+        });
+        return;
+    }
+
+    const TILE_BITS: usize = 3;
+    const TILE: usize = 1 << TILE_BITS;
+    let n_tiles = n_half >> TILE_BITS;
+    // Iterate upper-triangular tile pairs (ab <= cb) with balanced work across threads.
+    let total_pairs = n_tiles * (n_tiles + 1) / 2;
+    parallel_iter!(0..total_pairs).for_each(|idx| {
+        // Recover (ab, cb) with 0 <= ab <= cb < n_tiles from linear index.
+        // Using exact integer inverse of triangular number avoids load imbalance on diagonal rows.
+        let inv = total_pairs - 1 - idx;
+        let k = (((8 * inv + 1) as f64).sqrt() as usize - 1) / 2;
+        let k = if (k + 1) * (k + 2) / 2 <= inv { k + 1 } else { k };
+        let ab = n_tiles - 1 - k;
+        let cb = n_tiles - 1 - (inv - k * (k + 1) / 2);
+
+        let values = values.get();
+        let a_base = ab << TILE_BITS;
+        let c_base = cb << TILE_BITS;
+        for b in 0..mid_bits {
+            let b_mask = b << half;
+            if ab == cb {
+                for da in 0..TILE {
+                    let a = a_base | da;
+                    for dc in (da + 1)..TILE {
+                        let c = c_base | dc;
+                        let i = (a << high_shift) | b_mask | c;
+                        let j = (c << high_shift) | b_mask | a;
+                        let val0 = load(values.add(i << 4).cast_const());
+                        let val1 = load(values.add(j << 4).cast_const());
+                        store(values.add(i << 4), val1);
+                        store(values.add(j << 4), val0);
+                    }
+                }
+            } else {
+                for da in 0..TILE {
+                    let a = a_base | da;
+                    for dc in 0..TILE {
+                        let c = c_base | dc;
+                        let i = (a << high_shift) | b_mask | c;
+                        let j = (c << high_shift) | b_mask | a;
+                        let val0 = load(values.add(i << 4).cast_const());
+                        let val1 = load(values.add(j << 4).cast_const());
+                        store(values.add(i << 4), val1);
+                        store(values.add(j << 4), val0);
+                    }
+                }
             }
         }
     });
