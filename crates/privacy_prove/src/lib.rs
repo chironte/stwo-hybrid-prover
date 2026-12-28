@@ -75,6 +75,8 @@ pub struct RecursiveProverPrecomputes {
     pub base_column_pool: Arc<BaseColumnPool<SimdBackend>>,
     pub twiddles: Arc<TwiddleTree<SimdBackend>>,
     pub cairo_preprocessed_trace: Arc<PreProcessedTrace>,
+    pub cairo_preprocessed_tree:
+        LazyPrecompute<CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>>,
     pub cairo_verifier_config: Arc<CairoVerifierConfig>,
     pub circuit_preprocessed_tree:
         LazyPrecompute<CommitmentTreeProver<SimdBackend, Blake2sMerkleChannel>>,
@@ -132,6 +134,23 @@ pub fn prepare_recursive_prover_precomputes()
         Arc::new(CAIRO_PROVER_PARAMS.preprocessed_trace.to_preprocessed_trace());
     // Warm the Pedersen points table before gen_trace reads it.
     warm_pedersen_pp_trace(CAIRO_PROVER_PARAMS.preprocessed_trace);
+    let cairo_trace_for_tree = cairo_preprocessed_trace.clone();
+    let cairo_tree_twiddles = twiddles.clone();
+    let cairo_tree_pool = base_column_pool.clone();
+    let cairo_preprocessed_tree: LazyPrecompute<_> = LazyLock::new(Box::new(move || {
+        let polys = SimdBackend::interpolate_columns(
+            gen_trace(cairo_trace_for_tree),
+            &cairo_tree_twiddles,
+        );
+        CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
+            polys,
+            CAIRO_PCS_CONFIG.fri_params.log_blowup_factor,
+            &cairo_tree_twiddles,
+            CAIRO_PROVER_PARAMS.store_polynomials_coefficients,
+            cairo_lifting_log_size,
+            &cairo_tree_pool,
+        )
+    }));
     // The circuit preprocessing is not needed until the Cairo proof has been released.
     let config = cairo_verifier_config.clone();
     let preprocessed_circuit: Arc<LazyPrecompute<PreprocessedCircuit>> =
@@ -156,6 +175,7 @@ pub fn prepare_recursive_prover_precomputes()
         base_column_pool,
         twiddles,
         cairo_preprocessed_trace,
+        cairo_preprocessed_tree,
         cairo_verifier_config,
         circuit_preprocessed_tree,
         preprocessed_circuit,
@@ -202,27 +222,11 @@ pub fn privacy_recursive_prove(
     let (prover_input, output_preimage) = run_privacy_bootloader(pie)?;
 
     info!("Generate the cairo proof");
-    // Own this tree per proof so its evaluations can be reused by the circuit leg.
-    let cairo_polys = SimdBackend::interpolate_columns(
-        gen_trace(precomputes.cairo_preprocessed_trace.clone()),
-        &precomputes.twiddles,
-    );
-    let LiftingSizePolicy::Fixed(lifting) = CAIRO_PROVER_PARAMS.lifting_size_policy else {
-        unreachable!("privacy proving uses fixed lifting");
-    };
-    let cairo_tree = CommitmentTreeProver::<SimdBackend, Blake2sMerkleChannel>::new(
-        cairo_polys,
-        CAIRO_PCS_CONFIG.fri_params.log_blowup_factor,
-        &precomputes.twiddles,
-        CAIRO_PROVER_PARAMS.store_polynomials_coefficients,
-        lifting,
-        &precomputes.base_column_pool,
-    );
     let cairo_proof = prove_cairo_with_precompute(
         &precomputes.base_column_pool,
         &precomputes.twiddles,
         precomputes.cairo_preprocessed_trace.clone(),
-        MaybeOwned::Owned(cairo_tree),
+        MaybeOwned::Borrowed(&precomputes.cairo_preprocessed_tree),
         prover_input,
         CAIRO_PROVER_PARAMS,
     )?;
