@@ -549,6 +549,28 @@ mod tests {
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
 
+    #[test]
+    fn test_hash_16_grind_matches_hash_16_differential() {
+        let mut rng = SmallRng::seed_from_u64(0x2026_1228);
+        for _ in 0..32 {
+            let digest: [u32; 8] = rng.r#gen();
+            let hi: u32 = rng.r#gen();
+            let low_base: u32 = rng.r#gen();
+            let attempt_low = u32x16::from_array(std::array::from_fn(|i| low_base.wrapping_add(i as u32)));
+            let got = super::hash_16_grind(&digest, attempt_low, hi, 40);
+
+            let zero = u32x16::splat(0);
+            let msgs: [u32x16; 16] = std::array::from_fn(|i| match i {
+                0..=7 => u32x16::splat(digest[i]),
+                8 => attempt_low,
+                9 => u32x16::splat(hi),
+                _ => zero,
+            });
+            let expected = super::hash_16(msgs, 40)[0];
+            assert_eq!(got, expected);
+        }
+    }
+
     use super::{compress16, hash_16, transpose_msgs, untranspose_states};
     use crate::core::vcs::blake2_hash::Blake2sHasher;
     use crate::prover::backend::simd::blake2s_ref::compress;

@@ -193,3 +193,45 @@ fn mul_twiddle(v: PackedBaseField, twiddle_dbl: u32x16) -> PackedBaseField {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use aligned::{A64, Aligned};
+
+    use super::*;
+
+    #[test]
+    fn test_transpose_vecs_differential_even_and_odd() {
+        for log_n_vecs in 0..=13 {
+            let n_vecs = 1usize << log_n_vecs;
+            let n_elems = n_vecs * 16;
+            let mut got: Vec<Aligned<A64, [u32; 16]>> = (0..n_vecs)
+                .map(|v| Aligned([v as u32; 16]))
+                .collect();
+            let mut expected = got.clone();
+
+            unsafe {
+                transpose_vecs(got.as_mut_ptr() as *mut u32, log_n_vecs);
+            }
+
+            let half = log_n_vecs / 2;
+            let high_shift = log_n_vecs - half;
+            for a in 0..1 << half {
+                for b in 0..1 << (log_n_vecs & 1) {
+                    for c in 0..1 << half {
+                        let i = (a << high_shift) | (b << half) | c;
+                        let j = (c << high_shift) | (b << half) | a;
+                        if i < j {
+                            expected.swap(i, j);
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(got.len() * 16, n_elems);
+            for idx in 0..n_vecs {
+                assert_eq!(got[idx][0], expected[idx][0], "mismatch at log_n_vecs={log_n_vecs}, idx={idx}");
+            }
+        }
+    }
+}
