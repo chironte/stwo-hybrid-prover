@@ -56,6 +56,18 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, 10-repetition
   - Original `deps-v16`: `22.276 s` median (`22.222 s` mean), peak `VmHWM=4.08 GiB`, `MemoryCurrent=3.02 GiB`, `VmSwap=0`.
   - **Chironte Hybrid V2**: **`12.649 s` median** (`12.606 s` warm median, `12.721 s` mean across 4 consecutive proofs — **43.4% faster**), peak `VmHWM=3.36 GiB`, `MemoryCurrent=2.46 GiB`, cgroup `memory.peak=3.7 GiB`, `VmSwap=0`.
 
+## Hardware Requirements & Known Limitations
+
+- **CPU requirements:** Linux `x86_64` processor with **`AVX2`**, **`FMA`**, and **`BMI2`** instruction set extensions (validated on Intel Core i5-10400 @ 2.90 GHz). Binaries compiled with `-C target-feature=+avx2,+fma,+bmi2` will raise `SIGILL` on older CPUs lacking these flags.
+- **Memory & concurrency:** Designed for 8-vCPU / 10 GiB RAM hosts with `MAX_CONCURRENT_REQUESTS=1` (`MAX_QUEUED_REQUESTS=4`). Peak resident memory reaches ~3.36 GiB (`VmHWM`) / ~3.7 GiB cgroup `memory.peak` with `0` swap. Running multiple concurrent proofs on 10 GiB hosts is not supported without increasing RAM.
+- **Toolchain requirement:** Uses `RUSTC_BOOTSTRAP=1` with `cargo +stable` (`rustc 1.100`) because Stwo's SIMD backend relies on `portable_simd`.
+- **Storage proof window:** When paired with Juno, `starknet_proveTransaction` requires historical storage proofs at `HEAD - 10`; the RPC node must retain at least 32 recent blocks (e.g., `chironte/juno-snapshot-proofs` with `--rpc-storage-proof-window=32`).
+
+## Measurement Methodology
+
+- **Fixture microbenchmarks:** 10 repetitions per variant pinned to 6 effective vCPUs (`0-2,5,10-11`), measuring wall-clock median, user CPU time, `VmHWM`, cgroup memory delta, `PEAK_SWAP_KiB`, and full proof SHA-256 equivalence against `deps-v16`.
+- **Live Sepolia benchmarks:** Executed end-to-end via `starknet_proveTransaction` against `HEAD - 10` (and identical fixed-block comparisons) on the same 8-vCPU / 10 GiB prover host, sampling `MemoryCurrent`, `VmRSS`, `VmHWM`, `VmSwap`, and `CPUUsageNSec`.
+
 ## Attribution & License
 
 Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for full upstream attributions to **StarkWare** (`starkware-libs/proving`) and **SNIP-36 Prover Backend** (`proving-v2.patch`).
