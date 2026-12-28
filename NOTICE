@@ -1,0 +1,22 @@
+Chironte Hybrid V2 Stwo Prover
+Copyright 2026 Chironte
+SPDX-License-Identifier: Apache-2.0
+
+This repository is a derivative work based on:
+
+1. StarkWare Proving / Stwo (`starkware-libs/proving`)
+   Upstream revision: e0035ffc8 (tag SHARP8.0-RC1.1)
+   Copyright StarkWare Industries Ltd.
+   Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+2. StarkWare SNIP-36 Prover Backend (`proving-v2.patch`, tag `deps-v16`)
+   Low-Memory V2 streaming composition polynomial and Blake2s patches.
+   Licensed under the Apache License, Version 2.0.
+
+Modifications and additions by Chironte (2026):
+- `crates/privacy_prove/src/lib.rs`: `LazyPrecompute` reuse of `cairo_preprocessed_tree` across proving phases.
+- `crates/constraint-framework/src/prover/component_prover.rs`: Adaptive Hybrid V2 `BLOCK_COLUMNS_BYTES` and `MAX_LOG_N_BLOCKS` sizing to trade bounded memory within a 6 GiB cgroup budget for reduced composition-polynomial passes.
+- `crates/stwo/src/prover/backend/simd/fft/mod.rs`: L1/L2 cache-tiled `transpose_vecs` and differential tests.
+- `crates/stwo/src/prover/backend/simd/blake2s.rs` and `crates/stwo/src/prover/backend/simd/grind.rs`: Specialized `hash_16_grind` and early-exit Blake2s PoW grinding with differential tests.
+- `crates/common/src/prover_types/simd.rs` and `crates/constraint-framework/src/prover/simd_domain.rs`: Compatibility fixes for modern Rust toolchains (`rustc 1.100`).
+- `docs/benchmarks.md`, `CHANGELOG.md`, `README.md`, `scripts/bench_sepolia_prover.mjs`: Reproducible benchmarks and documentation.
