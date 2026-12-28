@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::SimdUint;
 use std::simd::u32x16;
@@ -12,7 +13,7 @@ use crate::core::channel::{Blake2sChannel, Channel, Keccak256Channel};
 use crate::core::fields::m31::P;
 use crate::core::proof_of_work::GrindOps;
 use crate::core::vcs::blake2_hash::Blake2sHasher;
-use crate::prover::backend::simd::blake2s::hash_16;
+use crate::prover::backend::simd::blake2s::hash_16_grind;
 use crate::prover::backend::simd::m31::N_LANES;
 
 // Note: GRIND_LOW_BITS is a cap on how much extra time we need to wait for all threads to finish.
@@ -39,9 +40,12 @@ impl GrindOps<Blake2sChannel> for SimdBackend {
         let prefixed_digest: &[u32] = cast_slice(&prefixed_digest.0[..]);
 
         #[cfg(not(feature = "parallel"))]
-        let res = (0..)
-            .find_map(|hi| grind_blake(prefixed_digest, hi, pow_bits))
-            .expect("Grind failed to find a solution.");
+        let res = {
+            let sentinel = AtomicU32::new(u32::MAX);
+            (0..)
+                .find_map(|hi| grind_blake(prefixed_digest, hi, pow_bits, &sentinel))
+                .expect("Grind failed to find a solution.")
+        };
 
         #[cfg(feature = "parallel")]
         let res = parallel_grind(prefixed_digest, pow_bits, grind_blake);
@@ -58,26 +62,25 @@ impl GrindOps<Blake2sChannel> for SimdBackend {
     }
 }
 
-fn grind_blake(digest: &[u32], hi: u32, pow_bits: u32) -> Option<u64> {
+fn grind_blake(
+    digest: &[u32],
+    hi: u32,
+    pow_bits: u32,
+    smallest_good_chunk: &AtomicU32,
+) -> Option<u64> {
     const DIGEST_SIZE: usize = std::mem::size_of::<[u32; 8]>();
     const NONCE_SIZE: usize = std::mem::size_of::<u64>();
-    let zero: u32x16 = u32x16::splat(0);
+    let digest_arr: [u32; 8] = digest.try_into().expect("digest len == 8");
     let offsets_vec = u32x16::from(std::array::from_fn(|i| i as u32));
     let pow_bits = u32x16::splat(pow_bits);
 
-    let state: [_; 8] = std::array::from_fn(|i| u32x16::splat(digest[i]));
-
     let mut attempt_low = offsets_vec;
-    let attempt_high = u32x16::splat(hi);
     for low in (0..(1 << GRIND_LOW_BITS)).step_by(N_LANES) {
-        let msgs = std::array::from_fn(|i| match i {
-            0..=7 => state[i],
-            8 => attempt_low,
-            9 => attempt_high,
-            _ => zero,
-        });
-        let res = hash_16(msgs, (DIGEST_SIZE + NONCE_SIZE) as u64);
-        let success_mask = res[0].trailing_zeros().simd_ge(pow_bits);
+        if (low & 0xFFFF) == 0 && hi >= smallest_good_chunk.load(Ordering::Relaxed) {
+            return None;
+        }
+        let res0 = hash_16_grind(&digest_arr, attempt_low, hi, (DIGEST_SIZE + NONCE_SIZE) as u64);
+        let success_mask = res0.trailing_zeros().simd_ge(pow_bits);
         if success_mask.any() {
             let i = success_mask.to_array().iter().position(|&x| x).unwrap();
             return Some(((hi as u64) << 32) + low as u64 + i as u64);
@@ -92,12 +95,9 @@ fn grind_blake(digest: &[u32], hi: u32, pow_bits: u32) -> Option<u64> {
 #[cfg(feature = "parallel")]
 fn parallel_grind<GRIND, DIGEST>(digest: DIGEST, pow_bits: u32, grind: GRIND) -> u64
 where
-    GRIND: Fn(DIGEST, u32, u32) -> Option<u64> + Send + Sync,
+    GRIND: Fn(DIGEST, u32, u32, &AtomicU32) -> Option<u64> + Send + Sync,
     DIGEST: Send + Sync + Copy,
 {
-    use core::sync::atomic::Ordering;
-    use std::sync::atomic::AtomicU32;
-
     let n_workers = rayon::current_num_threads() as u32;
     let next_chunk = AtomicU32::new(n_workers);
     let smallest_good_chunk = AtomicU32::new(u32::MAX);
@@ -106,7 +106,7 @@ where
         .filter_map(|thread_id| {
             let mut chunk_id = thread_id;
             loop {
-                if let Some(found) = grind(digest, chunk_id, pow_bits) {
+                if let Some(found) = grind(digest, chunk_id, pow_bits, &smallest_good_chunk) {
                     // Signal higher chunk handlers to stop.
                     let current_smallest_chunk = smallest_good_chunk.load(Ordering::Relaxed);
                     if chunk_id < current_smallest_chunk {
@@ -175,7 +175,9 @@ pub mod poseidon252 {
                 .expect("Grind failed to find a solution.");
 
             #[cfg(feature = "parallel")]
-            let res = parallel_grind(prefixed_digest, pow_bits, grind_poseidon);
+            let res = parallel_grind(prefixed_digest, pow_bits, |d, hi, p, _| {
+                grind_poseidon(d, hi, p)
+            });
 
             assert!(
                 ((res >> 32) as u32) < P,

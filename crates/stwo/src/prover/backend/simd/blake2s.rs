@@ -437,6 +437,89 @@ fn compress16_8lane<const HI: bool>(
     ]
 }
 
+/// Computes only the first output word (`res[0]`) of 16 finalized BLAKE2s instances for PoW
+/// grinding where `msg[0..8]` is `digest`, `msg[8]` is `attempt_low`, `msg[9]` is
+/// `attempt_high`, and `msg[10..16]` are zero. Bit-identical to `hash_16(...)[0]`.
+#[inline(always)]
+pub fn hash_16_grind(
+    digest: &[u32; 8],
+    attempt_low: u32x16,
+    attempt_high: u32,
+    bytes_in_msg: u64,
+) -> u32x16 {
+    #[inline(always)]
+    fn run_half(
+        digest: &[u32; 8],
+        low8: u32x8,
+        attempt_high: u32,
+        bytes_in_msg: u64,
+    ) -> u32x8 {
+        let zero = u32x8::splat(0);
+        let m: [u32x8; 16] = [
+            u32x8::splat(digest[0]),
+            u32x8::splat(digest[1]),
+            u32x8::splat(digest[2]),
+            u32x8::splat(digest[3]),
+            u32x8::splat(digest[4]),
+            u32x8::splat(digest[5]),
+            u32x8::splat(digest[6]),
+            u32x8::splat(digest[7]),
+            low8,
+            u32x8::splat(attempt_high),
+            zero,
+            zero,
+            zero,
+            zero,
+            zero,
+            zero,
+        ];
+        let h0 = u32x8::splat(IV[0] ^ 0x01010020);
+        let mut v = [
+            h0,
+            u32x8::splat(IV[1]),
+            u32x8::splat(IV[2]),
+            u32x8::splat(IV[3]),
+            u32x8::splat(IV[4]),
+            u32x8::splat(IV[5]),
+            u32x8::splat(IV[6]),
+            u32x8::splat(IV[7]),
+            u32x8::splat(IV[0]),
+            u32x8::splat(IV[1]),
+            u32x8::splat(IV[2]),
+            u32x8::splat(IV[3]),
+            u32x8::splat(IV[4] ^ (bytes_in_msg as u32)),
+            u32x8::splat(IV[5]),
+            u32x8::splat(IV[6] ^ 0xFFFFFFFF),
+            u32x8::splat(IV[7]),
+        ];
+        round8::<0>(&mut v, &m);
+        round8::<1>(&mut v, &m);
+        round8::<2>(&mut v, &m);
+        round8::<3>(&mut v, &m);
+        round8::<4>(&mut v, &m);
+        round8::<5>(&mut v, &m);
+        round8::<6>(&mut v, &m);
+        round8::<7>(&mut v, &m);
+        round8::<8>(&mut v, &m);
+        round8::<9>(&mut v, &m);
+        h0 ^ v[0] ^ v[8]
+    }
+
+    let lo = run_half(
+        digest,
+        std::simd::simd_swizzle!(attempt_low, [0, 1, 2, 3, 4, 5, 6, 7]),
+        attempt_high,
+        bytes_in_msg,
+    );
+    let hi = run_half(
+        digest,
+        std::simd::simd_swizzle!(attempt_low, [8, 9, 10, 11, 12, 13, 14, 15]),
+        attempt_high,
+        bytes_in_msg,
+    );
+    std::simd::simd_swizzle!(lo, hi, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+}
+
 /// Compresses 16 blake2s instances.
 pub fn compress16(
     h_vecs: [u32x16; 8],
