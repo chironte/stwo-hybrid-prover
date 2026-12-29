@@ -38,12 +38,13 @@ jobs:
     name: privacy-prove & circuit-prover check
     runs-on: ubuntu-24.04
     env:
+      RUSTC_BOOTSTRAP: "1"
       RUSTFLAGS: "-C target-feature=+avx2,+fma,+bmi2"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-01-15
+          toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
       - name: Check privacy-prove and circuit-prover
         run: |
