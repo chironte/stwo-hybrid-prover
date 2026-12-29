@@ -39,13 +39,21 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RUSTC_BOOTSTRAP: "1"
+      RUSTUP_TOOLCHAIN: "stable"
       RUSTFLAGS: "-C target-feature=+avx2,+fma,+bmi2"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          toolchain: "1.100.0"
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          tool-cache: false
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check privacy-prove and circuit-prover
         run: |
+          rustc --version
           cargo check -p privacy-prove -p circuit-prover
