@@ -17,7 +17,7 @@ env:
 
 jobs:
   tests:
-    runs-on: namespace-profile-starkware-libs-proving-dev-xlarge-ubuntu-24-04-amd64
+    runs-on: ubuntu-24.04
     env:
       RUST_MIN_STACK: 4194304
       RUSTFLAGS: -C target-cpu=native
@@ -44,7 +44,7 @@ jobs:
   slow-tests:
     # TODO(Leo): consider running it also on PRs if cheap enough.
     if: ${{ github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-    runs-on: namespace-profile-starkware-libs-proving-dev-xlarge-ubuntu-24-04-amd64
+    runs-on: ubuntu-24.04
     strategy:
       # A failing shard must not cancel its siblings.
       fail-fast: false
@@ -86,7 +86,7 @@ jobs:
             -P ci
 
   cairo-prover-wasm:
-    runs-on: namespace-profile-starkware-libs-proving-dev-small-ubuntu-24-04-amd64
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
@@ -99,7 +99,7 @@ jobs:
         run: RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --target wasm64-unknown-unknown -Z build-std=std,panic_abort -p stwo-cairo-prover --release
 
   cairo-air-wasm:
-    runs-on: namespace-profile-starkware-libs-proving-dev-small-ubuntu-24-04-amd64
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
