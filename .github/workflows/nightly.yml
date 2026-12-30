@@ -1,12 +1,11 @@
 name: nightly CI 
 
 env:
-  NIGHTLY_VERSION: "nightly-2026-01-15"
+  RUST_TOOLCHAIN: "1.100.1"
+  RUSTC_BOOTSTRAP: "1"
 
 on:
-  schedule:
-    - cron: "0 0 * * *" # Runs at midnight UTC every day
-  workflow_dispatch: # Allows manual triggering
+  workflow_dispatch: # Allows manual triggering (schedule disabled for Chironte fork)
 
 jobs:
   stwo-cairo-prover-nightly-tests:
@@ -25,7 +24,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
-          toolchain: ${{ env.NIGHTLY_VERSION }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install latest nextest release
         uses: taiki-e/install-action@3d7d7cd5ac7f994c1892ae0c06165095b9139094 # v2
         with:
@@ -46,12 +45,13 @@ jobs:
             -P ci
 
   avx512-bench:
+    if: github.repository_owner == 'starkware-libs'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
-          toolchain: ${{ env.NIGHTLY_VERSION }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Run benchmark
         run: |
           cargo install cargo-criterion
@@ -74,12 +74,13 @@ jobs:
           alert-comment-cc-users: "@leo-starkware"
 
   avx512-bench-parallel:
+    if: github.repository_owner == 'starkware-libs'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
-          toolchain: ${{ env.NIGHTLY_VERSION }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Run benchmark
         run: |
           cargo install cargo-criterion
@@ -107,7 +108,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
-          toolchain: ${{ env.NIGHTLY_VERSION }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - name: Run clippy
         run: ./scripts/clippy.sh
@@ -116,7 +117,7 @@ jobs:
   # notification: green only if all jobs succeeded, red otherwise. Skipped jobs
   # are treated as success (same convention as the main CI gatekeeper).
   notify:
-    if: always()
+    if: always() && github.repository_owner == 'starkware-libs'
     needs:
       - stwo-cairo-prover-nightly-tests
       - avx512-bench

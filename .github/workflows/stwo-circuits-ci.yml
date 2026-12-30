@@ -1,7 +1,8 @@
 name: stwo-circuits CI
 
 env:
-  NIGHTLY_VERSION: "nightly-2026-01-15"
+  NIGHTLY_VERSION: "1.100.1"
+  RUSTC_BOOTSTRAP: "1"
 
 on:
   workflow_call:

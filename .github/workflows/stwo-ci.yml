@@ -1,8 +1,9 @@
 name: stwo CI
 
 env:
-  STABLE_VERSION: "1.94.0"
-  NIGHTLY_VERSION: "nightly-2026-01-15"
+  STABLE_VERSION: "1.100.1"
+  NIGHTLY_VERSION: "1.100.1"
+  RUSTC_BOOTSTRAP: "1"
 
 on:
   workflow_call:

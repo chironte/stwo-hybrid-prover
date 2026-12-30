@@ -11,13 +11,18 @@ concurrency:
   group: chironte-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
   cargo-lock:
     name: Cargo.lock check
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo fetch --locked
 
   stwo-hybrid-v2-tests:
@@ -28,18 +33,20 @@ jobs:
       RUSTFLAGS: "-C target-feature=+avx2,+fma,+bmi2"
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - name: Run stwo and stwo-constraint-framework release tests
         run: |
-          cargo test --release -p stwo -p stwo-constraint-framework --features stwo/prover,stwo/parallel
+          rustc --version
+          cargo test --release -p stwo -p stwo-constraint-framework --features stwo/prover,stwo/parallel,stwo-constraint-framework/prover
 
   privacy-prove-check:
-    name: privacy-prove & circuit-prover check
+    name: privacy-prove, circuit-prover & stwo-cairo-prover check
     runs-on: ubuntu-24.04
     env:
       RUSTC_BOOTSTRAP: "1"
-      RUSTUP_TOOLCHAIN: "stable"
       RUSTFLAGS: "-C target-feature=+avx2,+fma,+bmi2"
     steps:
       - uses: actions/checkout@v7
@@ -51,9 +58,11 @@ jobs:
           haskell: true
           large-packages: false
           tool-cache: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - name: Check privacy-prove and circuit-prover
+      - name: Check privacy-prove, circuit-prover and stwo-cairo-prover
         run: |
           rustc --version
-          cargo check -p privacy-prove -p circuit-prover
+          cargo check -p privacy-prove -p circuit-prover -p stwo-cairo-prover --tests
